@@ -9,8 +9,101 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+use parking_lot::Mutex;
 
 use super::ax::El;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+}
+
+/// Bottom-right 1px corner across all active displays (in global AX screen coordinates).
+/// Placing a window's top-left here leaves at most a 1px corner inside the screen edge.
+pub fn offscreen_corner() -> (f64, f64) {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0 && count > 0;
+    let displays: &[u32] = if ok { &ids[..count as usize] } else { &[unsafe { CGMainDisplayID() }] };
+    let mut best: Option<(f64, f64)> = None;
+    for &d in displays {
+        let b = unsafe { CGDisplayBounds(d) };
+        if b.w <= 0.0 || b.h <= 0.0 {
+            continue;
+        }
+        let corner = ((b.x + b.w - 1.0).round(), (b.y + b.h - 1.0).round());
+        best = match best {
+            None => Some(corner),
+            Some(cur) if corner.0 > cur.0 || (corner.0 == cur.0 && corner.1 > cur.1) => Some(corner),
+            Some(cur) => Some(cur),
+        };
+    }
+    best.unwrap_or((1439.0, 899.0))
+}
+
+fn is_near_corner(pos: (f64, f64), corner: (f64, f64)) -> bool {
+    (pos.0 - corner.0).abs() <= 48.0 && (pos.1 - corner.1).abs() <= 48.0
+}
+
+fn primary_window(pid: i32) -> Option<El> {
+    let app = El::app(pid);
+    let mut fallback = None;
+    for w in app.windows() {
+        let n = w.node();
+        if n.subrole == "AXStandardWindow" && n.title.starts_with("Gemini") {
+            return Some(w);
+        }
+        if fallback.is_none() && n.subrole == "AXStandardWindow" {
+            fallback = Some(w);
+        }
+    }
+    fallback
+}
+
+/// Move Gemini's main window to the bottom-right 1px corner (remembering its prior position)
+/// and hide the app so even a momentary OS/app unhide won't flash the window across the screen.
+pub fn park_and_hide(saved_pos: &Mutex<Option<(f64, f64)>>) -> bool {
+    if let Some(p) = pid() {
+        if let Some(w) = primary_window(p) {
+            let corner = offscreen_corner();
+            if let Some(cur) = w.point_attr("AXPosition") {
+                if !is_near_corner(cur, corner) {
+                    *saved_pos.lock() = Some(cur);
+                }
+            }
+            let _ = w.set_point("AXPosition", corner.0, corner.1);
+        }
+    }
+    hide()
+}
+
+/// Restore Gemini's main window from the 1px corner back to its normal screen position.
+pub fn restore_window_position(saved_pos: &Mutex<Option<(f64, f64)>>) {
+    let Some(p) = pid() else { return };
+    let Some(w) = primary_window(p) else { return };
+    let corner = offscreen_corner();
+    let cur = w.point_attr("AXPosition");
+    let target = saved_pos
+        .lock()
+        .take()
+        .filter(|pos| !is_near_corner(*pos, corner));
+    if let Some((x, y)) = target {
+        let _ = w.set_point("AXPosition", x, y);
+    } else if cur.map(|c| is_near_corner(c, corner)).unwrap_or(false) {
+        let _ = w.set_point("AXPosition", 120.0, 80.0);
+    }
+}
 
 pub const BUNDLE_ID: &str = "com.google.GeminiMacOS";
 

@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use super::app;
@@ -74,6 +76,9 @@ pub struct Worker {
     ready: bool,
     restart_needed: bool,
     keep_hidden: bool,
+    hide_guard: Arc<AtomicBool>,
+    saved_window_pos: Arc<Mutex<Option<(f64, f64)>>>,
+    observer: Option<ax::AppObserver>,
     prompted_trust: bool,
     models_loaded: bool,
     watches: HashMap<String, Watch>,
@@ -129,6 +134,9 @@ impl GeminiHandle {
                     ready: false,
                     restart_needed,
                     keep_hidden,
+                    hide_guard: Arc::new(AtomicBool::new(keep_hidden)),
+                    saved_window_pos: Arc::new(Mutex::new(None)),
+                    observer: None,
                     prompted_trust: false,
                     models_loaded: false,
                     watches: HashMap::new(),
@@ -248,6 +256,40 @@ impl GeminiHandle {
 }
 
 impl Worker {
+    fn should_hide(&self) -> bool {
+        self.keep_hidden && !self.status.show_window
+    }
+
+    fn sync_hide_guard(&mut self) {
+        let hide = self.should_hide();
+        self.hide_guard.store(hide, Ordering::Relaxed);
+        if !hide {
+            self.observer = None;
+            return;
+        }
+        let Some(pid) = app::pid() else {
+            self.observer = None;
+            return;
+        };
+        if self.observer.as_ref().map(|o| o.pid()) == Some(pid) {
+            return;
+        }
+        let guard = self.hide_guard.clone();
+        let saved = self.saved_window_pos.clone();
+        self.observer = ax::AppObserver::start(pid, move || {
+            if guard.load(Ordering::Relaxed) {
+                app::park_and_hide(&saved);
+            }
+        });
+    }
+
+    fn park_and_hide_if_needed(&mut self) {
+        self.sync_hide_guard();
+        if self.should_hide() {
+            app::park_and_hide(&self.saved_window_pos);
+        }
+    }
+
     fn emit_status(&mut self) {
         self.status.running = app::is_running();
         self.status.hidden = self.status.running && app::is_hidden();
@@ -381,9 +423,7 @@ impl Worker {
             self.set_phase(DriverPhase::NeedsLogin, Some("Gemini 尚未登录。请显示 Gemini 窗口完成登录。".into()));
             return;
         }
-        if self.keep_hidden && !self.status.show_window {
-            app::hide();
-        }
+        self.park_and_hide_if_needed();
         if !self.models_loaded {
             self.set_phase(DriverPhase::Starting, Some("正在等待 Gemini 加载账号并读取模型列表…".into()));
             match self.load_models() {
@@ -433,6 +473,7 @@ impl Worker {
                     Some(c) => self.d.send_in_chat(c, &text, &images, model.as_deref()).map(|_| c.clone()),
                 };
                 self.status.current_model = self.d.current_model().or(self.status.current_model.take());
+                self.park_and_hide_if_needed();
                 self.set_phase(DriverPhase::Ready, None);
                 match res {
                     Ok(cid) => {
@@ -464,15 +505,23 @@ impl Worker {
             }
             Cmd::ShowWindow(show) => {
                 self.status.show_window = show;
+                self.sync_hide_guard();
                 if show {
+                    app::restore_window_position(&self.saved_window_pos);
                     app::unhide_and_activate();
                 } else {
-                    app::hide();
+                    app::park_and_hide(&self.saved_window_pos);
                 }
                 self.emit_status();
             }
             Cmd::SetKeepHidden(v) => {
                 self.keep_hidden = v;
+                self.sync_hide_guard();
+                if v && !self.status.show_window {
+                    app::park_and_hide(&self.saved_window_pos);
+                } else if !v {
+                    app::restore_window_position(&self.saved_window_pos);
+                }
             }
             Cmd::Restart => {
                 self.last_error_at = None;
@@ -512,8 +561,12 @@ impl Worker {
                 let _ = reply.send(items);
             }
             Cmd::Shutdown { quit_gemini, done } => {
+                self.hide_guard.store(false, Ordering::Relaxed);
+                self.observer = None;
                 if quit_gemini {
                     app::quit(Duration::from_secs(6));
+                } else {
+                    app::restore_window_position(&self.saved_window_pos);
                 }
                 let _ = done.send(());
                 return true;
@@ -525,14 +578,16 @@ impl Worker {
     fn tick(&mut self) {
         if !self.d.attach() {
             // Gemini quit or crashed: relaunch on the next bootstrap step.
+            self.observer = None;
             self.ready = false;
             self.models_loaded = false;
             self.d.sel = None;
             self.set_phase(DriverPhase::Launching, Some("Gemini 已退出，正在重新启动…".into()));
             return;
         }
-        if self.keep_hidden && !self.status.show_window && !app::is_hidden() {
-            app::hide();
+        self.sync_hide_guard();
+        if self.should_hide() && !app::is_hidden() {
+            app::park_and_hide(&self.saved_window_pos);
         }
         if self.last_status_refresh.elapsed() > Duration::from_secs(5) {
             self.last_status_refresh = Instant::now();

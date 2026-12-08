@@ -2,6 +2,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use accessibility_sys::*;
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -9,7 +11,15 @@ use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFType, CFTypeRef,
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
+use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRef};
 use core_foundation::string::CFString;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
 
 pub struct El(AXUIElementRef);
 
@@ -227,6 +237,23 @@ impl El {
         self.copy_attr(name).and_then(|v| v.downcast::<CFNumber>().and_then(|n| n.to_f64()))
     }
 
+    pub fn point_attr(&self, name: &str) -> Option<(f64, f64)> {
+        let v = self.copy_attr(name)?;
+        let r = v.as_CFTypeRef();
+        if unsafe { CFGetTypeID(r) != AXValueGetTypeID() } {
+            return None;
+        }
+        let mut pt = CGPoint { x: 0.0, y: 0.0 };
+        let ok = unsafe {
+            AXValueGetValue(r as AXValueRef, kAXValueTypeCGPoint, &mut pt as *mut CGPoint as *mut c_void)
+        };
+        if ok {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
     pub fn el_attr(&self, name: &str) -> Option<El> {
         let v = self.copy_attr(name)?;
         let r = v.as_CFTypeRef();
@@ -361,6 +388,109 @@ impl El {
     pub fn set_num(&self, attr: &str, value: f64) -> Result<(), i32> {
         let v = CFNumber::from(value);
         self.set_raw(attr, v.as_CFTypeRef())
+    }
+
+    pub fn set_point(&self, attr: &str, x: f64, y: f64) -> Result<(), i32> {
+        let pt = CGPoint { x, y };
+        let val = unsafe { AXValueCreate(kAXValueTypeCGPoint, &pt as *const CGPoint as *const c_void) };
+        if val.is_null() {
+            return Err(kAXErrorFailure);
+        }
+        let res = self.set_raw(attr, val as CFTypeRef);
+        unsafe { CFRelease(val as CFTypeRef) };
+        res
+    }
+}
+
+/// Event-driven AXObserver running on a dedicated CFRunLoop thread.
+/// Fires `on_event` within milliseconds whenever the target app unhides, activates, or opens a window.
+pub struct AppObserver {
+    pid: i32,
+    stop_flag: Arc<AtomicBool>,
+    runloop: Option<usize>, // CFRunLoopRef stored as usize for Send
+}
+
+struct ObserverCtx {
+    on_event: Box<dyn Fn() + Send + Sync>,
+}
+
+unsafe extern "C" fn ax_observer_cb(
+    _observer: AXObserverRef,
+    _element: AXUIElementRef,
+    _notification: core_foundation_sys::string::CFStringRef,
+    refcon: *mut c_void,
+) {
+    if !refcon.is_null() {
+        let ctx = &*(refcon as *const ObserverCtx);
+        (ctx.on_event)();
+    }
+}
+
+impl AppObserver {
+    pub fn start(pid: i32, on_event: impl Fn() + Send + Sync + 'static) -> Option<AppObserver> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_flag.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();
+
+        std::thread::Builder::new()
+            .name(format!("gemini-ax-observer-{pid}"))
+            .spawn(move || unsafe {
+                let mut obs: AXObserverRef = ptr::null_mut();
+                if AXObserverCreate(pid, ax_observer_cb, &mut obs) != kAXErrorSuccess || obs.is_null() {
+                    let _ = tx.send(None);
+                    return;
+                }
+                let app_el = AXUIElementCreateApplication(pid);
+                let ctx = Box::into_raw(Box::new(ObserverCtx { on_event: Box::new(on_event) }));
+                for notif in ["AXApplicationShown", "AXApplicationActivated", "AXWindowCreated"] {
+                    let n = cfstr(notif);
+                    let _ = AXObserverAddNotification(obs, app_el, n.as_concrete_TypeRef(), ctx as *mut c_void);
+                }
+                let rl = CFRunLoop::get_current();
+                let src = AXObserverGetRunLoopSource(obs);
+                core_foundation_sys::runloop::CFRunLoopAddSource(
+                    rl.as_concrete_TypeRef(),
+                    src,
+                    kCFRunLoopDefaultMode,
+                );
+                let rl_ref = rl.as_concrete_TypeRef();
+                // Retain once for AppObserver (released in Drop) and keep one for this thread.
+                CFRetain(rl_ref as CFTypeRef);
+                let _ = tx.send(Some(rl_ref as usize));
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    core_foundation_sys::runloop::CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0);
+                }
+
+                core_foundation_sys::runloop::CFRunLoopRemoveSource(
+                    rl.as_concrete_TypeRef(),
+                    src,
+                    kCFRunLoopDefaultMode,
+                );
+                CFRelease(app_el as CFTypeRef);
+                CFRelease(obs as CFTypeRef);
+                drop(Box::from_raw(ctx));
+            })
+            .ok()?;
+
+        let runloop = rx.recv().ok().flatten()?;
+        Some(AppObserver { pid, stop_flag, runloop: Some(runloop) })
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+}
+
+impl Drop for AppObserver {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(rl) = self.runloop.take() {
+            unsafe {
+                core_foundation_sys::runloop::CFRunLoopStop(rl as CFRunLoopRef);
+                CFRelease(rl as CFTypeRef);
+            }
+        }
     }
 }
 
