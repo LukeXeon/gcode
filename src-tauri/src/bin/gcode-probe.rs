@@ -135,7 +135,7 @@ async fn main() {
                 }
             }
             println!("ready after {:?}", started.elapsed());
-            let chat = h.send_turn(1, None, text, model).await;
+            let chat = h.send_turn(1, None, text, vec![], model).await;
             println!("send_turn -> {chat:?}");
             let Ok(chat) = chat else { return };
             let deadline = Instant::now() + Duration::from_secs(600);
@@ -276,7 +276,7 @@ async fn e2e(args: &[String]) {
     });
     let _ = tokio::time::timeout(Duration::from_secs(120), ready_rx.wait_for(|r| *r)).await;
     let session = core.create_session(&ws.to_string_lossy(), Some("e2e".into()), Some(mode), None).unwrap();
-    let turn = core.send_message(&session.id, &prompt).unwrap();
+    let turn = core.send_message(&session.id, &prompt, vec![]).unwrap();
     println!("turn {} sent (mode {:?})", turn.id, mode);
     let started = Instant::now();
     loop {

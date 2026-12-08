@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, AtSign, Bot, Shield, ShieldAlert, Square, ShieldCheck, ShieldOff, ClipboardList } from "lucide-react";
+import { ArrowUp, AtSign, Bot, ImagePlus, Shield, ShieldAlert, Square, ShieldCheck, ShieldOff, ClipboardList, X } from "lucide-react";
 import { toast } from "sonner";
 
 import type { PermissionMode } from "../bindings/PermissionMode";
@@ -7,8 +7,67 @@ import type { SessionInfo } from "../bindings/SessionInfo";
 import { isActive, MODE_HINT, MODE_LABEL, MODES } from "../lib/format";
 import { api, errorText } from "../lib/ipc";
 import { cn, mod } from "../lib/utils";
-import { EMPTY_LIST, sendMessage, setDraft, setUi, updateSession, useApp } from "../store/app";
+import {
+  addDraftImages,
+  EMPTY_LIST,
+  removeDraftImage,
+  sendMessage,
+  setDraft,
+  setUi,
+  updateSession,
+  useApp,
+  type DraftImage,
+} from "../store/app";
 import { Select } from "./ui";
+
+const MAX_IMAGES = 8;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
+
+function inferMime(file: File): string | null {
+  const t = file.type.toLowerCase();
+  if (ALLOWED_MIMES.has(t)) return t === "image/jpg" ? "image/jpeg" : t;
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "png") return "image/png";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "gif") return "image/gif";
+  if (ext === "webp") return "image/webp";
+  return null;
+}
+
+function readImageFile(file: File): Promise<DraftImage> {
+  return new Promise((resolve, reject) => {
+    const mime = inferMime(file);
+    if (!mime) {
+      reject(new Error(`不支持的图片格式：${file.name || file.type || "未知"}（支持 PNG/JPG/GIF/WebP）`));
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      reject(new Error(`图片“${file.name || "粘贴的图片"}”超过 8 MB 限制`));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const comma = dataUrl.indexOf(",");
+      if (comma < 0) {
+        reject(new Error("图片编码失败"));
+        return;
+      }
+      const ext = mime === "image/jpeg" ? "jpg" : mime.split("/")[1] || "png";
+      resolve({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name: file.name && file.name.trim() ? file.name : `pasted-image.${ext}`,
+        mimeType: mime,
+        dataBase64: dataUrl.slice(comma + 1),
+        previewUrl: dataUrl,
+        sizeBytes: file.size,
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 export const MODE_ICON: Record<PermissionMode, typeof Shield> = {
   ask: Shield,
@@ -62,15 +121,18 @@ export function ModelSelect({ session, side = "top" }: { session: SessionInfo; s
 
 export function Composer({ session }: { session: SessionInfo }) {
   const draft = useApp((s) => s.drafts[session.id] ?? "");
+  const images = useApp((s) => s.draftImages[session.id] ?? EMPTY_LIST);
   const focusTick = useApp((s) => s.ui.focusComposer);
   const data = useApp((s) => s.data[session.id]);
   const models = useApp((s) => s.gemini?.models ?? EMPTY_LIST);
   const ready = useApp((s) => s.gemini?.phase === "ready" || s.gemini?.phase === "busy");
   const ta = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const [caret, setCaret] = useState(0);
   const [sugs, setSugs] = useState<Suggestion[]>([]);
   const [sel, setSel] = useState(0);
+  const [dragging, setDragging] = useState(false);
 
   const activeTurn = useMemo(() => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status) && t.status !== "queued"), [data?.turns]);
   const queued = (data?.turns ?? []).filter((t) => t.status === "queued").length;
@@ -171,9 +233,76 @@ export function Composer({ session }: { session: SessionInfo }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft, caret, session.id, models.join(",")]);
 
+  const appendImageFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    const room = MAX_IMAGES - images.length;
+    if (room <= 0) {
+      toast.error(`单条消息最多附带 ${MAX_IMAGES} 张图片`);
+      return;
+    }
+    const picked = files.slice(0, room);
+    if (files.length > room) {
+      toast.warning(`已截断为最多 ${MAX_IMAGES} 张图片`);
+    }
+    const added: DraftImage[] = [];
+    for (const f of picked) {
+      try {
+        added.push(await readImageFile(f));
+      } catch (err) {
+        toast.error(errorText(err));
+      }
+    }
+    if (added.length > 0) {
+      addDraftImages(session.id, added);
+    }
+  };
+
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const imgFiles: File[] = [];
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length === 0 && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        if (inferMime(f)) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      void appendImageFiles(imgFiles);
+    }
+  };
+
+  const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.dataTransfer.types.includes("Files")) {
+      e.preventDefault();
+      if (!dragging) setDragging(true);
+    }
+  };
+
+  const onDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragging(false);
+    }
+  };
+
+  const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setDragging(false);
+    const files = Array.from(e.dataTransfer.files).filter((f) => inferMime(f) !== null);
+    if (files.length > 0) {
+      e.preventDefault();
+      void appendImageFiles(files);
+    }
+  };
+
   const submit = () => {
-    if (!draft.trim()) return;
-    void sendMessage(session.id, draft);
+    if (!draft.trim() && images.length === 0) return;
+    void sendMessage(session.id, draft, images);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -225,7 +354,15 @@ export function Composer({ session }: { session: SessionInfo }) {
           有 {pending.length} 个操作等待你批准，点击查看
         </button>
       )}
-      <div className="relative rounded-xl border border-line-strong bg-elev shadow-sm focus-within:border-accent/60">
+      <div
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        className={cn(
+          "relative rounded-xl border border-line-strong bg-elev shadow-sm transition-colors focus-within:border-accent/60",
+          dragging && "border-accent bg-accent-soft/20",
+        )}
+      >
         {sugs.length > 0 && (
           <div className="absolute bottom-full left-0 mb-1.5 max-h-72 w-full overflow-y-auto rounded-lg border border-line-strong bg-elev p-1 shadow-xl">
             {sugs.map((s, i) => (
@@ -246,25 +383,63 @@ export function Composer({ session }: { session: SessionInfo }) {
             ))}
           </div>
         )}
+        {images.length > 0 && (
+          <div className="flex flex-wrap gap-2 px-3 pt-3">
+            {images.map((img) => (
+              <div key={img.id} className="group relative size-16 overflow-hidden rounded-lg border border-line-strong bg-sunken">
+                <img src={img.previewUrl} alt={img.name} title={img.name} className="size-full object-cover" />
+                <button
+                  type="button"
+                  title="移除图片"
+                  onClick={() => removeDraftImage(session.id, img.id)}
+                  className="absolute right-0.5 top-0.5 flex size-4.5 items-center justify-center rounded-full bg-black/65 text-white opacity-0 transition-opacity hover:bg-black/85 group-hover:opacity-100"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <textarea
           ref={ta}
           value={draft}
           rows={1}
           spellCheck={false}
-          placeholder={ready ? "描述你要完成的编码任务…  （@ 引用文件，/ 命令，Shift+Enter 换行）" : "Gemini 尚未就绪，消息会在就绪后发送失败，请先查看底部状态栏"}
+          placeholder={ready ? "描述你要完成的编码任务…  （@ 引用文件，/ 命令，可直接粘贴图片，Shift+Enter 换行）" : "Gemini 尚未就绪，消息会在就绪后发送失败，请先查看底部状态栏"}
           onChange={(e) => {
             setDraft(session.id, e.target.value);
             setCaret(e.target.selectionStart);
           }}
           onSelect={(e) => setCaret((e.target as HTMLTextAreaElement).selectionStart)}
+          onPaste={onPaste}
           onCompositionStart={() => (composing.current = true)}
           onCompositionEnd={() => (composing.current = false)}
           onKeyDown={onKeyDown}
           className="block w-full resize-none bg-transparent px-3.5 pt-3 pb-1 text-[13.5px] leading-relaxed outline-none placeholder:text-subtle"
         />
+        <input
+          ref={fileInput}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const picked = Array.from(e.target.files ?? []);
+            e.target.value = "";
+            void appendImageFiles(picked);
+          }}
+        />
         <div className="flex items-center gap-1 px-2 pb-2">
           <ModeSelect session={session} />
           <ModelSelect session={session} />
+          <button
+            type="button"
+            title="添加图片（也支持直接粘贴或拖拽）"
+            onClick={() => fileInput.current?.click()}
+            className="flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg"
+          >
+            <ImagePlus className="size-3.5" />
+          </button>
           {queued > 0 && <span className="ml-1 text-[11.5px] text-subtle">已排队 {queued} 条</span>}
           <div className="flex-1" />
           {activeTurn ? (
@@ -280,7 +455,7 @@ export function Composer({ session }: { session: SessionInfo }) {
           <button
             type="button"
             title="发送（Enter）"
-            disabled={!draft.trim()}
+            disabled={!draft.trim() && images.length === 0}
             onClick={submit}
             className="flex size-7 items-center justify-center rounded-lg bg-accent text-accent-fg hover:brightness-110 disabled:opacity-35"
           >

@@ -1,10 +1,13 @@
 //! Operations on the Gemini UI. Everything here is synchronous and runs on the driver thread.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
+use objc2_foundation::{NSArray, NSData, NSString};
 
 use super::app;
 use super::ax::{El, Tree};
@@ -38,6 +41,15 @@ pub fn wait_for<T>(timeout: Duration, step: Duration, mut f: impl FnMut() -> Opt
 
 fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn image_uti(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "jpg" | "jpeg" => "public.jpeg",
+        "gif" => "com.compuserve.gif",
+        "webp" => "org.webmproject.webp",
+        _ => "public.png",
+    }
 }
 
 impl Driver {
@@ -276,14 +288,114 @@ impl Driver {
         Ok(names)
     }
 
-    /// Put `text` in the composer and submit it.
-    pub fn type_and_send(&self, text: &str) -> Result<()> {
+    fn find_paste_menu_item(&self) -> Option<El> {
+        let app = self.app_el.as_ref()?;
+        let bar = app.el_attr("AXMenuBar")?;
+        let mut by_title = None;
+        for top in bar.children() {
+            for menu in top.children() {
+                for item in menu.children() {
+                    let cmd = item.str_attr("AXMenuItemCmdChar").unwrap_or_default();
+                    let mods = item.num_attr("AXMenuItemCmdModifiers").map(|n| n as i64).unwrap_or(-1);
+                    if cmd.eq_ignore_ascii_case("v") && mods == 0 {
+                        return Some(item);
+                    }
+                    if by_title.is_none() {
+                        let t = item.str_attr("AXTitle").unwrap_or_default();
+                        if matches!(t.as_str(), "Paste" | "粘贴" | "貼上") {
+                            by_title = Some(item);
+                        }
+                    }
+                }
+            }
+        }
+        by_title
+    }
+
+    /// Best-effort: paste local image files into Gemini's composer via NSPasteboard + Edit->Paste,
+    /// restoring the user's previous clipboard contents afterwards.
+    fn paste_images(&self, input: &El, images: &[PathBuf]) {
+        if images.is_empty() {
+            return;
+        }
+        let Some(paste_item) = self.find_paste_menu_item() else {
+            log::warn!("找不到 Gemini 的“粘贴”菜单项，跳过图片粘贴");
+            return;
+        };
+        let pb = NSPasteboard::generalPasteboard();
+        // Snapshot current pasteboard items so we can restore them afterwards.
+        let backup: Vec<Vec<(String, Vec<u8>)>> = pb
+            .pasteboardItems()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.types()
+                            .iter()
+                            .filter_map(|ty| {
+                                let data = item.dataForType(&ty)?;
+                                Some((ty.to_string(), data.to_vec()))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for path in images {
+            let Ok(bytes) = std::fs::read(path) else {
+                log::warn!("读取待粘贴图片失败：{}", path.display());
+                continue;
+            };
+            let uti = image_uti(path);
+            pb.clearContents();
+            let ns_type = NSString::from_str(uti);
+            let ns_data = NSData::with_bytes(&bytes);
+            pb.setData_forType(Some(&ns_data), &ns_type);
+            let _ = input.set_bool("AXFocused", true);
+            sleep_ms(60);
+            if let Err(e) = paste_item.press() {
+                log::warn!("粘贴图片到 Gemini 失败（AX 错误 {e}）：{}", path.display());
+            } else {
+                sleep_ms(350);
+            }
+        }
+
+        // Restore previous clipboard contents.
+        pb.clearContents();
+        if !backup.is_empty() {
+            let mut restored: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                Vec::with_capacity(backup.len());
+            for entries in backup {
+                if entries.is_empty() {
+                    continue;
+                }
+                let item = NSPasteboardItem::new();
+                for (ty, bytes) in entries {
+                    let ns_type = NSString::from_str(&ty);
+                    let ns_data = NSData::with_bytes(&bytes);
+                    let _ = item.setData_forType(&ns_data, &ns_type);
+                }
+                restored.push(ProtocolObject::from_retained(item));
+            }
+            if !restored.is_empty() {
+                let arr = NSArray::from_retained_slice(&restored);
+                let _ = pb.writeObjects(&arr);
+            }
+        }
+    }
+
+    /// Put `text` (and optional `images`) in the composer and submit it.
+    pub fn type_and_send(&self, text: &str, images: &[PathBuf]) -> Result<()> {
         let pane = self.pane()?;
         let input = pane.input.ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
         if pane.stop.is_some() {
             bail!("Gemini 正在回答上一条消息，无法发送");
         }
         let _ = input.set_bool("AXFocused", true);
+        if !images.is_empty() {
+            self.paste_images(&input, images);
+        }
         input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
         let want = norm(text);
         wait_for(Duration::from_secs(3), Duration::from_millis(80), || {
@@ -291,7 +403,8 @@ impl Driver {
             (norm(&p.input_value) == want).then_some(())
         })
         .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
-        let send = wait_for(Duration::from_secs(4), Duration::from_millis(100), || {
+        let send_wait = if images.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
+        let send = wait_for(send_wait, Duration::from_millis(100), || {
             self.pane().ok()?.send.filter(|(_, enabled)| *enabled).map(|(e, _)| e)
         })
         .ok_or_else(|| anyhow!("发送按钮不可用"))?;
@@ -305,14 +418,14 @@ impl Driver {
     }
 
     /// Start a new task-mode chat with `text`; returns the new chat id.
-    pub fn new_task(&self, text: &str, model: Option<&str>) -> Result<String> {
+    pub fn new_task(&self, text: &str, images: &[PathBuf], model: Option<&str>) -> Result<String> {
         let before: HashSet<String> = self.sidebar().into_iter().map(|e| e.chat_id).collect();
         self.press_new_chat()?;
         self.ensure_task_mode()?;
         if let Some(m) = model {
             self.select_model(m)?;
         }
-        self.type_and_send(text)?;
+        self.type_and_send(text, images)?;
         wait_for(Duration::from_secs(20), Duration::from_millis(250), || {
             let entries = self.sidebar();
             entries
@@ -355,7 +468,7 @@ impl Driver {
         Ok(())
     }
 
-    pub fn send_in_chat(&self, chat_id: &str, text: &str, model: Option<&str>) -> Result<()> {
+    pub fn send_in_chat(&self, chat_id: &str, text: &str, images: &[PathBuf], model: Option<&str>) -> Result<()> {
         self.open_chat(chat_id)?;
         if let Some(m) = model {
             if self.current_model().as_deref() != Some(m) {
@@ -363,7 +476,7 @@ impl Driver {
                 let _ = self.select_model(m);
             }
         }
-        self.type_and_send(text)
+        self.type_and_send(text, images)
     }
 
     pub fn stop(&self, chat_id: &str) -> Result<()> {

@@ -488,7 +488,7 @@ mod tests {
         let t2 = db.insert_turn("s_1", "again", None).unwrap();
         assert_eq!(t2.index, 2);
         let item = db
-            .insert_item("s_1", Some(t.id), &ItemData::UserMessage { text: "hello".into() })
+            .insert_item("s_1", Some(t.id), &ItemData::UserMessage { text: "hello".into(), images: vec![] })
             .unwrap();
         let items = db.list_items("s_1").unwrap();
         assert_eq!(items.len(), 1);

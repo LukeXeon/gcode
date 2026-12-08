@@ -47,6 +47,8 @@ pub struct MessageContext<'a> {
     pub custom_instructions: &'a str,
     /// Extra notes for this turn (e.g. files were rewound by the user).
     pub notes: &'a [String],
+    /// Local paths of images attached to this turn.
+    pub attachments: &'a [String],
 }
 
 pub fn build_message(ctx: &MessageContext, user_text: &str) -> String {
@@ -75,8 +77,18 @@ pub fn build_message(ctx: &MessageContext, user_text: &str) -> String {
         out.push_str(n);
         out.push('\n');
     }
+    for p in ctx.attachments {
+        out.push_str("【附带图片】");
+        out.push_str(p);
+        out.push('\n');
+    }
     out.push('\n');
-    out.push_str(user_text.trim());
+    let body = user_text.trim();
+    if body.is_empty() && !ctx.attachments.is_empty() {
+        out.push_str("请查看附带的图片。");
+    } else {
+        out.push_str(body);
+    }
     out
 }
 
@@ -103,7 +115,12 @@ pub fn strip_header(text: &str) -> String {
         lines.remove(0);
     }
     while let Some(first) = lines.first() {
-        if first.starts_with("请使用 gcode 工具") || first.starts_with("【规划模式】") || first.starts_with("【说明】") || first.trim().is_empty() {
+        if first.starts_with("请使用 gcode 工具")
+            || first.starts_with("【规划模式】")
+            || first.starts_with("【说明】")
+            || first.starts_with("【附带图片】")
+            || first.trim().is_empty()
+        {
             lines.remove(0);
         } else {
             break;
@@ -126,9 +143,11 @@ mod tests {
             first_turn: true,
             custom_instructions: "",
             notes: &["文件已回滚".to_string()],
+            attachments: &["/tmp/a.png".to_string()],
         };
         let m = build_message(&ctx, "修复 bug");
         assert!(m.starts_with("[GCode sid=s_abc123 turn=1 "));
+        assert!(m.contains("【附带图片】/tmp/a.png"));
         assert_eq!(parse_sid(&m).as_deref(), Some("s_abc123"));
         assert_eq!(strip_header(&m), "修复 bug");
     }

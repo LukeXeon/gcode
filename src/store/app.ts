@@ -3,6 +3,7 @@ import { toast } from "sonner";
 
 import type { ChangedFile } from "../bindings/ChangedFile";
 import type { GeminiStatus } from "../bindings/GeminiStatus";
+import type { ImageInput } from "../bindings/ImageInput";
 import type { JobInfo } from "../bindings/JobInfo";
 import type { PermissionMode } from "../bindings/PermissionMode";
 import type { SessionInfo } from "../bindings/SessionInfo";
@@ -37,6 +38,15 @@ export interface UiState {
   focusComposer: number;
 }
 
+export interface DraftImage {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  previewUrl: string;
+  sizeBytes: number;
+}
+
 export interface AppState {
   ready: boolean;
   bootError: string | null;
@@ -48,6 +58,7 @@ export interface AppState {
   currentId: string | null;
   data: Record<string, SessionData>;
   drafts: Record<string, string>;
+  draftImages: Record<string, DraftImage[]>;
   ui: UiState;
 }
 
@@ -125,6 +136,7 @@ export const useApp = create<AppState>(() => ({
   currentId: null,
   data: {},
   drafts: {},
+  draftImages: {},
   ui: {
     sidebar: true,
     right: true,
@@ -153,6 +165,24 @@ export function setUi(p: Partial<UiState>) {
 
 export function setDraft(sid: string, text: string) {
   set((s) => ({ drafts: { ...s.drafts, [sid]: text } }));
+}
+
+export function addDraftImages(sid: string, imgs: DraftImage[]) {
+  if (imgs.length === 0) return;
+  set((s) => ({ draftImages: { ...s.draftImages, [sid]: [...(s.draftImages[sid] ?? []), ...imgs] } }));
+}
+
+export function removeDraftImage(sid: string, id: string) {
+  set((s) => ({
+    draftImages: {
+      ...s.draftImages,
+      [sid]: (s.draftImages[sid] ?? []).filter((img) => img.id !== id),
+    },
+  }));
+}
+
+export function setDraftImages(sid: string, imgs: DraftImage[]) {
+  set((s) => ({ draftImages: { ...s.draftImages, [sid]: imgs } }));
 }
 
 function fail(prefix: string) {
@@ -240,15 +270,22 @@ export async function deleteSession(id: string, deleteGeminiChat: boolean) {
   await api.deleteSession(id, deleteGeminiChat).catch(fail("删除会话失败"));
 }
 
-export async function sendMessage(sid: string, text: string) {
+export async function sendMessage(sid: string, text: string, images: DraftImage[] = []) {
   const t = text.trim();
-  if (!t) return;
+  if (!t && images.length === 0) return;
   setDraft(sid, "");
+  if (images.length > 0) setDraftImages(sid, []);
+  const payload: ImageInput[] = images.map((img) => ({
+    dataBase64: img.dataBase64,
+    mimeType: img.mimeType,
+    name: img.name,
+  }));
   try {
-    const turn = await api.send(sid, t);
+    const turn = await api.send(sid, t, payload);
     patchData(sid, (d) => ({ turns: upsertTurn(d.turns, turn) }));
   } catch (e) {
     setDraft(sid, text);
+    if (images.length > 0) setDraftImages(sid, images);
     toast.error(`发送失败：${errorText(e)}`);
   }
 }

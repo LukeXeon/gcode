@@ -1,6 +1,7 @@
 //! The driver thread: owns all AX access, runs Gemini's lifecycle and watches active chats.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ pub enum Cmd {
         turn_id: i64,
         chat_id: Option<String>,
         text: String,
+        images: Vec<PathBuf>,
         model: Option<String>,
         reply: oneshot::Sender<Result<String, String>>,
     },
@@ -145,9 +147,16 @@ impl GeminiHandle {
         self.tx.send(c).is_ok()
     }
 
-    pub async fn send_turn(&self, turn_id: i64, chat_id: Option<String>, text: String, model: Option<String>) -> Result<String, String> {
+    pub async fn send_turn(
+        &self,
+        turn_id: i64,
+        chat_id: Option<String>,
+        text: String,
+        images: Vec<PathBuf>,
+        model: Option<String>,
+    ) -> Result<String, String> {
         let (reply, rx) = oneshot::channel();
-        if !self.send(Cmd::SendTurn { turn_id, chat_id, text, model, reply }) {
+        if !self.send(Cmd::SendTurn { turn_id, chat_id, text, images, model, reply }) {
             return closed();
         }
         rx.await.unwrap_or_else(|_| closed())
@@ -413,15 +422,15 @@ impl Worker {
     /// Returns true on shutdown.
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
-            Cmd::SendTurn { turn_id, chat_id, text, model, reply } => {
+            Cmd::SendTurn { turn_id, chat_id, text, images, model, reply } => {
                 if !self.ready {
                     let _ = reply.send(Err(self.not_ready_err()));
                     return false;
                 }
                 self.set_phase(DriverPhase::Busy, Some("正在向 Gemini 发送消息…".into()));
                 let res = match &chat_id {
-                    None => self.d.new_task(&text, model.as_deref()),
-                    Some(c) => self.d.send_in_chat(c, &text, model.as_deref()).map(|_| c.clone()),
+                    None => self.d.new_task(&text, &images, model.as_deref()),
+                    Some(c) => self.d.send_in_chat(c, &text, &images, model.as_deref()).map(|_| c.clone()),
                 };
                 self.status.current_model = self.d.current_model().or(self.status.current_model.take());
                 self.set_phase(DriverPhase::Ready, None);

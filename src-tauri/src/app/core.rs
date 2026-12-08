@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 
@@ -24,6 +25,57 @@ use crate::mcp::host::{Authz, SessionCtx, ToolHost};
 use crate::mcp::tools::{self, fs::ReadTracker, shell::JobManager};
 
 pub const DEFAULT_TITLE: &str = "新会话";
+const MAX_IMAGES_PER_MESSAGE: usize = 8;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn save_attachments(sid: &str, images: &[ImageInput]) -> Result<Vec<ImageAttachment>> {
+    if images.is_empty() {
+        return Ok(vec![]);
+    }
+    if images.len() > MAX_IMAGES_PER_MESSAGE {
+        return Err(anyhow!("单条消息最多附带 {MAX_IMAGES_PER_MESSAGE} 张图片"));
+    }
+    let dir = settings::attachments_dir().join(sid);
+    std::fs::create_dir_all(&dir)?;
+    let mut out = Vec::with_capacity(images.len());
+    for (idx, img) in images.iter().enumerate() {
+        let (mime, ext) = match img.mime_type.trim().to_lowercase().as_str() {
+            "image/png" => ("image/png", "png"),
+            "image/jpeg" | "image/jpg" => ("image/jpeg", "jpg"),
+            "image/gif" => ("image/gif", "gif"),
+            "image/webp" => ("image/webp", "webp"),
+            other => return Err(anyhow!("不支持的图片格式：{other}（支持 PNG/JPG/GIF/WebP）")),
+        };
+        let b64 = img.data_base64.trim();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| anyhow!("图片数据解码失败"))?;
+        if raw.is_empty() {
+            return Err(anyhow!("图片内容为空"));
+        }
+        if raw.len() > MAX_IMAGE_BYTES {
+            return Err(anyhow!("单张图片不能超过 8 MB"));
+        }
+        let short = &uuid::Uuid::new_v4().to_string()[..8];
+        let file_name = format!("{}-{short}.{ext}", now_ms());
+        let path = dir.join(&file_name);
+        std::fs::write(&path, &raw)?;
+        let display_name = img
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("image-{}.{ext}", idx + 1));
+        out.push(ImageAttachment {
+            path: path.to_string_lossy().into_owned(),
+            mime_type: mime.to_string(),
+            name: display_name,
+            size_bytes: raw.len() as u64,
+        });
+    }
+    Ok(out)
+}
 
 /// Abstraction over the Tauri app handle so the core can be tested without a window.
 pub trait Emitter: Send + Sync + 'static {
@@ -333,6 +385,7 @@ impl AppCore {
             rt.approvals.retain(|_, a| a.sid != id);
         }
         self.reads.forget_session(id);
+        let _ = std::fs::remove_dir_all(settings::attachments_dir().join(id));
         self.db.delete_session(id)?;
         self.emitter.emit("gcode://session-removed", json!({ "id": id }));
         Ok(())
@@ -405,14 +458,37 @@ impl AppCore {
 
     // ------------------------------------------------------------------ messages
 
-    pub fn send_message(self: &Arc<Self>, sid: &str, text: &str) -> Result<TurnInfo> {
+    pub fn read_attachment_data_url(&self, path: &str) -> Result<String> {
+        let root = settings::attachments_dir();
+        let target = PathBuf::from(path);
+        if !paths::is_inside(&target, &root) {
+            return Err(anyhow!("无权读取该图片路径"));
+        }
+        let mime = match target.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => return Err(anyhow!("不支持的图片格式")),
+        };
+        let meta = std::fs::metadata(&target).map_err(|_| anyhow!("图片文件不存在"))?;
+        if meta.len() > 8 * 1024 * 1024 {
+            return Err(anyhow!("图片超过 8 MB"));
+        }
+        let bytes = std::fs::read(&target)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:{mime};base64,{b64}"))
+    }
+
+    pub fn send_message(self: &Arc<Self>, sid: &str, text: &str, images: Vec<ImageInput>) -> Result<TurnInfo> {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && images.is_empty() {
             return Err(anyhow!("消息不能为空"));
         }
         let row = self.db.get_session(sid)?.ok_or_else(|| anyhow!("会话不存在"))?;
+        let saved = save_attachments(sid, &images)?;
         let turn = self.db.insert_turn(sid, text, row.model.as_deref())?;
-        self.add_item(sid, Some(turn.id), ItemData::UserMessage { text: text.to_string() });
+        self.add_item(sid, Some(turn.id), ItemData::UserMessage { text: text.to_string(), images: saved });
         self.emit("gcode://turn-updated", &turn);
         let busy = {
             let mut rt = self.rt.lock();
@@ -432,6 +508,18 @@ impl AppCore {
         Ok(turn)
     }
 
+    fn turn_attachment_paths(&self, sid: &str, turn_id: i64) -> Vec<String> {
+        let Ok(items) = self.db.list_items(sid) else { return vec![] };
+        for it in items {
+            if it.turn_id == Some(turn_id) {
+                if let ItemData::UserMessage { images, .. } = it.data {
+                    return images.into_iter().map(|i| i.path).collect();
+                }
+            }
+        }
+        vec![]
+    }
+
     fn start_turn(self: &Arc<Self>, sid: &str, turn_id: i64) {
         let Ok(Some(row)) = self.db.get_session(sid) else { return };
         let Ok(Some(turn)) = self.db.get_turn(turn_id) else { return };
@@ -449,6 +537,8 @@ impl AppCore {
             s.idle_since = None;
             std::mem::take(&mut s.pending_notes)
         };
+        let attachments = self.turn_attachment_paths(sid, turn_id);
+        let image_paths: Vec<PathBuf> = attachments.iter().map(PathBuf::from).collect();
         let settings = self.settings.read().clone();
         let message = prompt::build_message(
             &MessageContext {
@@ -459,6 +549,7 @@ impl AppCore {
                 first_turn,
                 custom_instructions: &settings.custom_instructions,
                 notes: &notes,
+                attachments: &attachments,
             },
             &turn.user_text,
         );
@@ -469,7 +560,7 @@ impl AppCore {
         let sid = sid.to_string();
         let chat = row.gemini_chat_id.clone();
         tauri::async_runtime::spawn(async move {
-            match me.gemini.send_turn(turn_id, chat.clone(), message.clone(), model).await {
+            match me.gemini.send_turn(turn_id, chat.clone(), message.clone(), image_paths, model).await {
                 Ok(chat_id) => {
                     let _ = me.db.set_turn_sent_text(turn_id, &message);
                     if chat.is_none() {
@@ -944,7 +1035,7 @@ impl AppCore {
                 if let Some(fb) = feedback.filter(|f| !f.trim().is_empty()) {
                     // Deliver the user's reason as the next message once this turn ends.
                     if let Ok(turn) = self.db.insert_turn(&p.sid, &format!("（我拒绝了刚才的操作）{}", fb.trim()), None) {
-                        self.add_item(&p.sid, Some(turn.id), ItemData::UserMessage { text: turn.user_text.clone() });
+                        self.add_item(&p.sid, Some(turn.id), ItemData::UserMessage { text: turn.user_text.clone(), images: vec![] });
                         self.emit("gcode://turn-updated", &turn);
                         let mut rt = self.rt.lock();
                         rt.sessions.entry(p.sid.clone()).or_default().queue.push_front(turn.id);
@@ -1040,7 +1131,7 @@ impl AppCore {
                     t.status = TurnStatus::Done;
                     t.ended_at = Some(now_ms());
                     self.db.update_turn(&t)?;
-                    self.db.insert_item(&info.id, Some(t.id), &ItemData::UserMessage { text: clean })?;
+                    self.db.insert_item(&info.id, Some(t.id), &ItemData::UserMessage { text: clean, images: vec![] })?;
                     current = Some(t.id);
                 }
                 Row::Assistant(a) => {

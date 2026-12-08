@@ -24,6 +24,7 @@ import {
 import { toast } from "sonner";
 
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { ImageAttachment } from "../bindings/ImageAttachment";
 import type { SessionInfo } from "../bindings/SessionInfo";
 import type { ToolCallView } from "../bindings/ToolCallView";
 import type { TurnInfo } from "../bindings/TurnInfo";
@@ -312,10 +313,82 @@ function TurnDivider({ turn, onRewind }: { turn: TurnInfo; onRewind: () => void 
   );
 }
 
-function UserBubble({ text }: { text: string }) {
+const attachmentDataCache = new Map<string, string>();
+
+function AttachmentThumb({ img, onPreview }: { img: ImageAttachment; onPreview: (src: string, name: string) => void }) {
+  const [src, setSrc] = useState<string | null>(() => attachmentDataCache.get(img.path) ?? null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const cached = attachmentDataCache.get(img.path);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    let alive = true;
+    void api
+      .readAttachmentDataUrl(img.path)
+      .then((url) => {
+        if (!alive) return;
+        if (url) {
+          attachmentDataCache.set(img.path, url);
+          setSrc(url);
+        } else {
+          setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (alive) setFailed(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [img.path]);
+
+  if (failed) {
+    return (
+      <div className="flex h-20 w-24 items-center justify-center rounded-lg border border-line bg-sunken px-2 text-center text-[11px] text-subtle" title={img.path}>
+        {img.name}
+      </div>
+    );
+  }
+  if (!src) {
+    return <div className="h-24 w-24 animate-pulse rounded-lg border border-line bg-sunken" />;
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onPreview(src, img.name)}
+      title={img.name}
+      className="group relative overflow-hidden rounded-lg border border-line-strong bg-sunken transition-transform hover:scale-[1.01]"
+    >
+      <img src={src} alt={img.name} className="max-h-44 max-w-[240px] object-cover" />
+    </button>
+  );
+}
+
+function UserBubble({
+  text,
+  images,
+  onPreview,
+}: {
+  text: string;
+  images?: ImageAttachment[];
+  onPreview: (src: string, name: string) => void;
+}) {
+  const hasImages = Boolean(images && images.length > 0);
   return (
     <div className="flex justify-end">
-      <div className="selectable max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-accent-soft px-3.5 py-2 text-[13.5px] leading-relaxed">{text}</div>
+      <div className="max-w-[85%] space-y-2 rounded-2xl rounded-tr-md bg-accent-soft px-3.5 py-2 text-[13.5px] leading-relaxed">
+        {hasImages && (
+          <div className="flex flex-wrap gap-2">
+            {images!.map((img) => (
+              <AttachmentThumb key={img.path} img={img} onPreview={onPreview} />
+            ))}
+          </div>
+        )}
+        {text && <div className="selectable whitespace-pre-wrap break-words">{text}</div>}
+      </div>
     </div>
   );
 }
@@ -327,6 +400,16 @@ export function Timeline({ session }: { session: SessionInfo }) {
   const stick = useRef(true);
   const [showJump, setShowJump] = useState(false);
   const [rewindTurn, setRewindTurn] = useState<TurnInfo | null>(null);
+  const [previewImg, setPreviewImg] = useState<{ src: string; name: string } | null>(null);
+
+  useEffect(() => {
+    if (!previewImg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPreviewImg(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewImg]);
 
   const turns = useMemo(() => new Map((data?.turns ?? []).map((t) => [t.id, t])), [data?.turns]);
   const items = data?.items ?? [];
@@ -378,7 +461,7 @@ export function Timeline({ session }: { session: SessionInfo }) {
     const active = groupTurn ? isActive(groupTurn.status) : false;
     switch (d.type) {
       case "userMessage":
-        group.push(<UserBubble key={it.id} text={d.text} />);
+        group.push(<UserBubble key={it.id} text={d.text} images={d.images} onPreview={(src, name) => setPreviewImg({ src, name })} />);
         break;
       case "assistantMessage":
         group.push(
@@ -455,6 +538,24 @@ export function Timeline({ session }: { session: SessionInfo }) {
           }
         }}
       />
+      {previewImg && (
+        <div
+          onClick={() => setPreviewImg(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-[2px]"
+        >
+          <div onClick={(e) => e.stopPropagation()} className="relative max-h-[90vh] max-w-[90vw]">
+            <img src={previewImg.src} alt={previewImg.name} className="max-h-[85vh] max-w-[88vw] rounded-lg object-contain shadow-2xl" />
+            <button
+              type="button"
+              title="关闭（Esc）"
+              onClick={() => setPreviewImg(null)}
+              className="absolute -right-3 -top-3 flex size-7 items-center justify-center rounded-full bg-elev text-fg shadow-lg hover:bg-hover"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

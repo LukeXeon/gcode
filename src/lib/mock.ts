@@ -209,6 +209,8 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
       return { ...session, ...(a as object) } as T;
     case "send_message":
       return { ...turn, id: nextId++, userText: a.text as string, status: "queued" } as T;
+    case "read_attachment_data_url":
+      return "" as T;
     case "search_files":
       return ["src/login.ts", "src/login.test.ts", "package.json"].filter((f) => f.includes(String(a.query ?? ""))) as T;
     case "get_file_diff":

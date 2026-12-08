@@ -6,6 +6,7 @@ import type { Bootstrap } from "../bindings/Bootstrap";
 import type { ChangedFilesEvent } from "../bindings/ChangedFilesEvent";
 import type { GeminiChatEntry } from "../bindings/GeminiChatEntry";
 import type { GeminiStatus } from "../bindings/GeminiStatus";
+import type { ImageInput } from "../bindings/ImageInput";
 import type { JobOutputEvent } from "../bindings/JobOutputEvent";
 import type { JobsEvent } from "../bindings/JobsEvent";
 import type { PermissionMode } from "../bindings/PermissionMode";
@@ -51,7 +52,9 @@ export const api = {
   deleteSession: (id: string, deleteGeminiChat: boolean) =>
     invoke<null>("delete_session", { id, deleteGeminiChat }),
   timeline: (sessionId: string) => invoke<SessionTimeline>("get_timeline", { sessionId }),
-  send: (sessionId: string, text: string) => invoke<TurnInfo>("send_message", { sessionId, text }),
+  send: (sessionId: string, text: string, images?: ImageInput[]) =>
+    invoke<TurnInfo>("send_message", { sessionId, text, images: images && images.length > 0 ? images : undefined }),
+  readAttachmentDataUrl: (path: string) => invoke<string>("read_attachment_data_url", { path }),
   stop: (sessionId: string) => invoke<null>("stop_turn", { sessionId }),
   respondApproval: (a: {
     approvalId: string;

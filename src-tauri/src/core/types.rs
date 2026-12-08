@@ -226,10 +226,38 @@ pub enum NoticeLevel {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImageInput {
+    /// Base64-encoded image bytes (without `data:...;base64,` prefix).
+    pub data_base64: String,
+    /// MIME type, e.g. `image/png`, `image/jpeg`, `image/gif`, `image/webp`.
+    pub mime_type: String,
+    /// Original filename if known.
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImageAttachment {
+    /// Absolute path on disk under `~/.gcode/attachments/<sid>/...`.
+    pub path: String,
+    pub mime_type: String,
+    pub name: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, TS)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[ts(export)]
 pub enum ItemData {
-    UserMessage { text: String },
+    UserMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
+    },
     AssistantMessage { markdown: String, partial: bool },
     Progress { title: Option<String>, steps: Vec<String> },
     ToolCall(ToolCallView),

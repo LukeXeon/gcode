@@ -62,8 +62,13 @@ pub fn get_timeline(core: Core, session_id: String) -> R<SessionTimeline> {
 }
 
 #[tauri::command]
-pub fn send_message(core: Core, session_id: String, text: String) -> R<TurnInfo> {
-    core.inner().send_message(&session_id, &text).map_err(e)
+pub fn send_message(core: Core, session_id: String, text: String, images: Option<Vec<ImageInput>>) -> R<TurnInfo> {
+    core.inner().send_message(&session_id, &text, images.unwrap_or_default()).map_err(e)
+}
+
+#[tauri::command]
+pub fn read_attachment_data_url(core: Core, path: String) -> R<String> {
+    core.read_attachment_data_url(&path).map_err(e)
 }
 
 #[tauri::command]
