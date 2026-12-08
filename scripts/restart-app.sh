@@ -21,7 +21,7 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
-OLD_PID="$(ps -axo pid,command | awk '/\/Applications\/GCode\.app\/Contents\/MacOS\/gcode/ && !/awk/ {print $1; exit}')"
+OLD_PID="$(ps -axo pid,command | awk '/\/Applications\/GCode\.app\/Contents\/MacOS\/gcode/ && !/awk/ {if (!p) p=$1} END {print p}')"
 
 rm -rf "$STAGING"
 ditto "$APP_BUNDLE" "$STAGING"
