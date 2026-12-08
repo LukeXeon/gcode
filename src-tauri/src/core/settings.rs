@@ -34,6 +34,10 @@ pub fn attachments_dir() -> PathBuf {
     gcode_dir().join("attachments")
 }
 
+pub fn tool_outputs_dir() -> PathBuf {
+    gcode_dir().join("tool-outputs")
+}
+
 /// Write via a temp file + rename so a crash never leaves a truncated file.
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let dir = path.parent().context("路径没有父目录")?;

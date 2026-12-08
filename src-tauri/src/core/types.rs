@@ -576,3 +576,36 @@ pub struct JobOutputEvent {
     pub job_id: String,
     pub chunk: String,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitFileStatus {
+    pub path: String,
+    /// Two-letter porcelain v1 status, e.g. `" M"`, `"M "`, `"??"`, `"A "`, `" D"`.
+    pub status: String,
+    pub staged: bool,
+    pub untracked: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitWorktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitStatusInfo {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub files: Vec<GitFileStatus>,
+    #[serde(default)]
+    pub worktrees: Vec<GitWorktree>,
+}

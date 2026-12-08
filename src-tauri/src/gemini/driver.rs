@@ -205,7 +205,7 @@ impl Driver {
         let sel = self.sel()?;
         // Prefer the sidebar button (works while hidden); fall back to the File menu.
         let pane = self.pane_tree().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
-        let btn = pane.find(&|n| n.role == "AXButton" && sel.new_chat.iter().any(|t| *t == n.desc));
+        let btn = pane.find(&|n| n.role == "AXButton" && sel.new_chat.contains(&n.desc));
         match btn {
             Some(b) => b.el.press().map_err(|e| anyhow!("点击“发起新对话”失败（AX 错误 {e}）"))?,
             None => self.press_menu(&sel.menu_new_chat)?,
@@ -553,5 +553,11 @@ impl Driver {
         self.open_chat(chat_id)?;
         sleep_ms(400);
         self.transcript(400)
+    }
+}
+
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
     }
 }

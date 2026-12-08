@@ -6,7 +6,9 @@ import type { Bootstrap } from "../bindings/Bootstrap";
 import type { ChangedFilesEvent } from "../bindings/ChangedFilesEvent";
 import type { GeminiChatEntry } from "../bindings/GeminiChatEntry";
 import type { GeminiStatus } from "../bindings/GeminiStatus";
+import type { GitStatusInfo } from "../bindings/GitStatusInfo";
 import type { ImageInput } from "../bindings/ImageInput";
+import type { JobInfo } from "../bindings/JobInfo";
 import type { JobOutputEvent } from "../bindings/JobOutputEvent";
 import type { JobsEvent } from "../bindings/JobsEvent";
 import type { PermissionMode } from "../bindings/PermissionMode";
@@ -67,6 +69,15 @@ export const api = {
   fileDiff: (sessionId: string, path: string) => invoke<string>("get_file_diff", { sessionId, path }),
   searchFiles: (workspace: string, query: string, limit = 30) =>
     invoke<string[]>("search_files", { workspace, query, limit }),
+  gitStatus: (workspace: string) => invoke<GitStatusInfo>("get_git_status", { workspace }),
+  gitDiff: (workspace: string, path: string, untracked = false) =>
+    invoke<string>("get_git_diff", { workspace, path, untracked }),
+  gitStage: (workspace: string, path: string) => invoke<null>("git_stage_file", { workspace, path }),
+  gitUnstage: (workspace: string, path: string) => invoke<null>("git_unstage_file", { workspace, path }),
+  gitDiscard: (workspace: string, path: string, untracked: boolean) =>
+    invoke<null>("git_discard_file", { workspace, path, untracked }),
+  gitCommit: (workspace: string, message: string) => invoke<string>("git_commit_staged", { workspace, message }),
+  runCommand: (sessionId: string, command: string) => invoke<JobInfo>("run_shell_command", { sessionId, command }),
   getSettings: () => invoke<Settings>("get_settings"),
   updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
   showGemini: (show: boolean) => invoke<null>("gemini_show_window", { show }),

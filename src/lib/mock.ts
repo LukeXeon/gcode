@@ -215,6 +215,35 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
       return ["src/login.ts", "src/login.test.ts", "package.json"].filter((f) => f.includes(String(a.query ?? ""))) as T;
     case "get_file_diff":
       return diff as T;
+    case "get_git_status":
+      return {
+        isRepo: true,
+        branch: "main",
+        ahead: 0,
+        behind: 0,
+        files: [{ path: "src/login.ts", status: " M", staged: false, untracked: false }],
+        worktrees: [{ path: "/tmp/demo-workspace", branch: "main", head: "394d402" }],
+      } as T;
+    case "get_git_diff":
+      return diff as T;
+    case "git_stage_file":
+    case "git_unstage_file":
+    case "git_discard_file":
+      return null as T;
+    case "git_commit_staged":
+      return "[main abc1234] mock commit" as T;
+    case "run_shell_command":
+      return {
+        jobId: `j${nextId++}`,
+        sessionId: a.sessionId as string,
+        command: a.command as string,
+        cwd: "/tmp/demo-workspace",
+        status: "exited",
+        exitCode: 0,
+        startedAt: Date.now(),
+        endedAt: Date.now(),
+        outputBytes: 0,
+      } as T;
     case "list_gemini_chats":
       return [{ chatId: "c_1", title: "示例 Gemini 对话", badge: null, boundSessionId: null }] as T;
     case "run_selftest":

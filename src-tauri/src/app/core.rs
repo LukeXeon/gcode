@@ -394,6 +394,7 @@ impl AppCore {
         }
         self.reads.forget_session(id);
         let _ = std::fs::remove_dir_all(settings::attachments_dir().join(id));
+        let _ = std::fs::remove_dir_all(settings::tool_outputs_dir().join(id));
         self.db.delete_session(id)?;
         self.emitter.emit("gcode://session-removed", json!({ "id": id }));
         Ok(())

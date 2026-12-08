@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Circle, CircleCheck, CircleDot, FileMinus, FilePen, FilePlus, Square, Undo2 } from "lucide-react";
+import { ArrowLeft, Check, Circle, CircleCheck, CircleDot, FileMinus, FilePen, FilePlus, GitBranch, Minus, Play, Plus, RefreshCw, Square, Undo2 } from "lucide-react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 
 import type { ChangedFile } from "../bindings/ChangedFile";
+import type { GitFileStatus } from "../bindings/GitFileStatus";
 import type { SessionInfo } from "../bindings/SessionInfo";
 import { clock, relPath } from "../lib/format";
 import { api, errorText, openPath } from "../lib/ipc";
 import { cn } from "../lib/utils";
-import { EMPTY_LIST, EMPTY_MAP, setUi, useApp, type RightTab } from "../store/app";
+import { EMPTY_LIST, EMPTY_MAP, refreshGitStatus, setUi, useApp, type RightTab } from "../store/app";
 import { AnsiOutput, DiffView } from "./DiffView";
 import { Button, Confirm, IconButton, Pill, Spinner, Tabs } from "./ui";
 
@@ -57,7 +58,7 @@ function Changes({ session }: { session: SessionInfo }) {
             </Button>
           )}
         </div>
-        <div className="min-h-0 flex-1 overflow-auto">{loading ? <div className="p-4"><Spinner /></div> : <DiffView diff={diff ?? ""} maxLines={4000} className="py-1" />}</div>
+        <div className="min-h-0 flex-1 overflow-auto">{loading ? <div className="p-4"><Spinner /></div> : <DiffView diff={diff ?? ""} maxLines={4000} allowSplit className="py-1" />}</div>
         <RevertConfirm session={session} path={revert} onClose={() => setRevert(null)} />
       </div>
     );
@@ -154,7 +155,24 @@ function TerminalTab({ session }: { session: SessionInfo }) {
   const outputs = useApp((s) => s.data[session.id]?.jobOutput ?? EMPTY_MAP);
   const selected = useApp((s) => s.ui.selectedJob);
   const [base, setBase] = useState<Record<string, string>>({});
+  const [cmdInput, setCmdInput] = useState("");
+  const [runningCmd, setRunningCmd] = useState(false);
   const job = jobs.find((j) => j.jobId === selected) ?? jobs[jobs.length - 1];
+
+  const runCmd = async () => {
+    const c = cmdInput.trim();
+    if (!c || runningCmd) return;
+    setRunningCmd(true);
+    try {
+      const created = await api.runCommand(session.id, c);
+      setCmdInput("");
+      setUi({ selectedJob: created.jobId });
+    } catch (e) {
+      toast.error(`运行失败：${errorText(e)}`);
+    } finally {
+      setRunningCmd(false);
+    }
+  };
 
   useEffect(() => {
     if (!job) return;
@@ -174,42 +192,282 @@ function TerminalTab({ session }: { session: SessionInfo }) {
     };
   }, [job?.jobId, session.id]);
 
-  if (jobs.length === 0) return <div className="px-3 py-8 text-center text-[12px] text-subtle">还没有运行过命令</div>;
   const text = job ? (base[job.jobId] ?? "") + (outputs[job.jobId] ?? "") : "";
   return (
     <div className="flex h-full flex-col">
-      <div className="flex max-h-36 shrink-0 flex-col overflow-y-auto border-b border-line p-1">
-        {[...jobs].reverse().map((j) => (
-          <button
-            key={j.jobId}
-            type="button"
-            onClick={() => setUi({ selectedJob: j.jobId })}
-            className={cn("flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-hover", job?.jobId === j.jobId && "bg-active")}
-          >
-            <span className={cn("size-1.5 shrink-0 rounded-full", j.status === "running" ? "bg-accent gc-pulse" : j.exitCode === 0 ? "bg-ok" : "bg-danger")} />
-            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{j.command.split("\n")[0]}</span>
-            <span className="text-[10.5px] text-subtle">{clock(j.startedAt)}</span>
-          </button>
-        ))}
-      </div>
-      {job && (
+      {jobs.length === 0 ? (
+        <div className="flex-1 px-3 py-8 text-center text-[12px] text-subtle">还没有运行过命令，可在下方直接输入命令执行</div>
+      ) : (
         <>
-          <div className="flex items-center gap-2 px-2 py-1 text-[11px] text-subtle">
-            <span className="font-mono">{job.jobId}</span>
-            {job.status === "running" ? <Pill tone="accent">运行中</Pill> : <Pill tone={job.exitCode === 0 ? "ok" : "danger"}>{job.status === "timedOut" ? "超时" : job.status === "killed" ? "已结束" : `退出码 ${job.exitCode}`}</Pill>}
-            <span className="truncate font-mono">{job.cwd}</span>
-            <div className="flex-1" />
-            {job.status === "running" && (
-              <Button size="sm" variant="ghost" onClick={() => void api.killJob(session.id, job.jobId).catch((e) => toast.error(errorText(e)))}>
-                <Square className="size-3" /> 结束
-              </Button>
-            )}
+          <div className="flex max-h-36 shrink-0 flex-col overflow-y-auto border-b border-line p-1">
+            {[...jobs].reverse().map((j) => (
+              <button
+                key={j.jobId}
+                type="button"
+                onClick={() => setUi({ selectedJob: j.jobId })}
+                className={cn("flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-hover", job?.jobId === j.jobId && "bg-active")}
+              >
+                <span className={cn("size-1.5 shrink-0 rounded-full", j.status === "running" ? "bg-accent gc-pulse" : j.exitCode === 0 ? "bg-ok" : "bg-danger")} />
+                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{j.command.split("\n")[0]}</span>
+                <span className="text-[10.5px] text-subtle">{clock(j.startedAt)}</span>
+              </button>
+            ))}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto bg-sunken px-2.5 py-1.5">
-            <AnsiOutput text={text || "（暂无输出）"} />
-          </div>
+          {job && (
+            <>
+              <div className="flex items-center gap-2 px-2 py-1 text-[11px] text-subtle">
+                <span className="font-mono">{job.jobId}</span>
+                {job.status === "running" ? <Pill tone="accent">运行中</Pill> : <Pill tone={job.exitCode === 0 ? "ok" : "danger"}>{job.status === "timedOut" ? "超时" : job.status === "killed" ? "已结束" : `退出码 ${job.exitCode}`}</Pill>}
+                <span className="truncate font-mono">{job.cwd}</span>
+                <div className="flex-1" />
+                {job.status === "running" && (
+                  <Button size="sm" variant="ghost" onClick={() => void api.killJob(session.id, job.jobId).catch((e) => toast.error(errorText(e)))}>
+                    <Square className="size-3" /> 结束
+                  </Button>
+                )}
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto bg-sunken px-2.5 py-1.5">
+                <AnsiOutput text={text || "（暂无输出）"} />
+              </div>
+            </>
+          )}
         </>
       )}
+      <div className="flex shrink-0 items-center gap-1.5 border-t border-line bg-panel px-2 py-1.5">
+        <span className="font-mono text-[12px] text-subtle">$</span>
+        <input
+          value={cmdInput}
+          onChange={(e) => setCmdInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void runCmd();
+            }
+          }}
+          placeholder="在当前工作区运行命令…"
+          className="min-w-0 flex-1 bg-transparent font-mono text-[12px] outline-none placeholder:text-subtle"
+        />
+        <IconButton label="运行命令" disabled={!cmdInput.trim() || runningCmd} onClick={() => void runCmd()}>
+          <Play className="size-3.5" />
+        </IconButton>
+      </div>
+    </div>
+  );
+}
+
+function GitStatusBadge({ f }: { f: GitFileStatus }) {
+  const label = f.untracked ? "U" : f.status.trim() || "M";
+  const tone = f.untracked
+    ? "text-ok"
+    : label.includes("D")
+      ? "text-danger"
+      : label.includes("A")
+        ? "text-ok"
+        : "text-accent";
+  return <span className={cn("w-5 shrink-0 text-center font-mono text-[11px] font-medium", tone)}>{label}</span>;
+}
+
+function GitTab({ session }: { session: SessionInfo }) {
+  const git = useApp((s) => s.gitStatus[session.workspace]);
+  const [selected, setSelected] = useState<GitFileStatus | null>(null);
+  const [diff, setDiff] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [discardTarget, setDiscardTarget] = useState<GitFileStatus | null>(null);
+  const [commitMsg, setCommitMsg] = useState("");
+  const [committing, setCommitting] = useState(false);
+
+  useEffect(() => {
+    void refreshGitStatus(session.workspace);
+    setSelected(null);
+  }, [session.workspace]);
+
+  useEffect(() => {
+    if (!selected) return;
+    let alive = true;
+    setLoading(true);
+    api
+      .gitDiff(session.workspace, selected.path, selected.untracked)
+      .then((d) => alive && setDiff(d))
+      .catch((e) => toast.error(errorText(e)))
+      .finally(() => alive && setLoading(false));
+    return () => {
+      alive = false;
+    };
+  }, [selected, session.workspace, git]);
+
+  const reload = async () => {
+    setRefreshing(true);
+    try {
+      await refreshGitStatus(session.workspace);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const toggleStage = async (f: GitFileStatus) => {
+    try {
+      if (f.staged) await api.gitUnstage(session.workspace, f.path);
+      else await api.gitStage(session.workspace, f.path);
+      await refreshGitStatus(session.workspace);
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
+
+  const doCommit = async () => {
+    const msg = commitMsg.trim();
+    if (!msg || committing) return;
+    setCommitting(true);
+    try {
+      await api.gitCommit(session.workspace, msg);
+      setCommitMsg("");
+      toast.success("已提交暂存改动");
+      await refreshGitStatus(session.workspace);
+    } catch (e) {
+      toast.error(`提交失败：${errorText(e)}`);
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  if (selected) {
+    return (
+      <div className="flex h-full flex-col">
+        <div className="flex items-center gap-1 border-b border-line px-2 py-1">
+          <IconButton label="返回" onClick={() => setSelected(null)}>
+            <ArrowLeft className="size-4" />
+          </IconButton>
+          <button
+            type="button"
+            onClick={() => void openPath(`${session.workspace}/${selected.path}`)}
+            className="min-w-0 flex-1 truncate text-left font-mono text-[12px] hover:underline"
+            title="用默认程序打开"
+          >
+            {selected.path}
+          </button>
+          <GitStatusBadge f={selected} />
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto">
+          {loading ? <div className="p-4"><Spinner /></div> : <DiffView diff={diff || "（无文本差异）"} maxLines={4000} allowSplit className="py-1" />}
+        </div>
+      </div>
+    );
+  }
+
+  if (!git) {
+    return (
+      <div className="flex h-32 items-center justify-center">
+        <Spinner />
+      </div>
+    );
+  }
+  if (!git.isRepo) {
+    return <div className="px-3 py-8 text-center text-[12px] text-subtle">当前工作区不是 Git 仓库</div>;
+  }
+
+  const stagedCount = git.files.filter((f) => f.staged).length;
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center gap-2 border-b border-line px-2.5 py-1.5 text-[11.5px] text-subtle">
+        <GitBranch className="size-3.5 shrink-0" />
+        <span className="truncate font-mono text-fg">{git.branch ?? "HEAD"}</span>
+        {git.ahead > 0 && <span className="font-mono text-ok">↑{git.ahead}</span>}
+        {git.behind > 0 && <span className="font-mono text-warn">↓{git.behind}</span>}
+        <div className="flex-1" />
+        <IconButton label="刷新 Git 状态" onClick={() => void reload()}>
+          <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
+        </IconButton>
+      </div>
+      {git.worktrees && git.worktrees.length > 1 && (
+        <div className="border-b border-line bg-panel/60 px-2.5 py-1.5 text-[11px]">
+          <div className="mb-1 text-subtle">Worktrees（{git.worktrees.length}）</div>
+          <div className="space-y-0.5">
+            {git.worktrees.map((wt) => (
+              <div key={wt.path} className="flex items-center gap-1.5 truncate font-mono">
+                <span className="text-accent">{wt.branch ?? wt.head}</span>
+                <span className="truncate text-subtle" title={wt.path}>{wt.path}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+        {git.files.length === 0 ? (
+          <div className="px-3 py-8 text-center text-[12px] text-subtle">工作区干净，没有未提交的改动</div>
+        ) : (
+          git.files.map((f) => (
+            <div key={`${f.status}:${f.path}`} className="group flex items-center gap-1 rounded-md px-1.5 py-1 hover:bg-hover">
+              <GitStatusBadge f={f} />
+              <button
+                type="button"
+                onClick={() => setSelected(f)}
+                title={f.path}
+                className="min-w-0 flex-1 truncate text-left font-mono text-[12px]"
+              >
+                {f.path}
+              </button>
+              {f.staged && <Pill tone="ok">暂存</Pill>}
+              <IconButton
+                label={f.staged ? "取消暂存" : "暂存"}
+                className="size-5 opacity-0 group-hover:opacity-100"
+                onClick={() => void toggleStage(f)}
+              >
+                {f.staged ? <Minus className="size-3" /> : <Plus className="size-3" />}
+              </IconButton>
+              <IconButton
+                label="放弃更改"
+                className="size-5 opacity-0 group-hover:opacity-100"
+                onClick={() => setDiscardTarget(f)}
+              >
+                <Undo2 className="size-3" />
+              </IconButton>
+            </div>
+          ))
+        )}
+      </div>
+      {stagedCount > 0 && (
+        <div className="shrink-0 space-y-1.5 border-t border-line bg-panel p-2">
+          <textarea
+            value={commitMsg}
+            onChange={(e) => setCommitMsg(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                void doCommit();
+              }
+            }}
+            rows={2}
+            placeholder={`提交 ${stagedCount} 个暂存文件（⌘⏎ 提交）…`}
+            className="block w-full resize-none rounded-md border border-line-strong bg-bg px-2 py-1.5 text-[12px] outline-none focus:border-accent"
+          />
+          <div className="flex justify-end">
+            <Button size="sm" variant="primary" disabled={!commitMsg.trim() || committing} onClick={() => void doCommit()}>
+              <Check className="size-3.5" /> 提交（{stagedCount}）
+            </Button>
+          </div>
+        </div>
+      )}
+      <Confirm
+        open={discardTarget !== null}
+        onClose={() => setDiscardTarget(null)}
+        title="放弃文件更改"
+        danger
+        confirmText="放弃更改"
+        body={discardTarget ? `确定要丢弃 ${discardTarget.path} 的本地修改吗？${discardTarget.untracked ? "该未跟踪文件将被删除。" : ""}此操作无法撤销。` : ""}
+        onConfirm={async () => {
+          if (!discardTarget) return;
+          try {
+            await api.gitDiscard(session.workspace, discardTarget.path, discardTarget.untracked);
+            toast.success("已放弃更改");
+            await refreshGitStatus(session.workspace);
+          } catch (e) {
+            toast.error(errorText(e));
+            throw e;
+          }
+        }}
+      />
     </div>
   );
 }
@@ -219,7 +477,13 @@ export function RightPanel({ session }: { session: SessionInfo }) {
   const counts = useApp(
     useShallow((s) => {
       const d = s.data[session.id];
-      return { files: d?.changedFiles.length ?? 0, todos: d?.todos.filter((t) => t.status !== "completed").length ?? 0, jobs: d?.jobs.filter((j) => j.status === "running").length ?? 0 };
+      const g = s.gitStatus[session.workspace];
+      return {
+        files: d?.changedFiles.length ?? 0,
+        git: g?.files.length ?? 0,
+        todos: d?.todos.filter((t) => t.status !== "completed").length ?? 0,
+        jobs: d?.jobs.filter((j) => j.status === "running").length ?? 0,
+      };
     }),
   );
   const label = (t: string, n: number) => (
@@ -236,6 +500,7 @@ export function RightPanel({ session }: { session: SessionInfo }) {
           onChange={(v) => setUi({ rightTab: v })}
           tabs={[
             { value: "changes", label: label("改动", counts.files) },
+            { value: "git", label: label("Git", counts.git) },
             { value: "plan", label: label("计划", counts.todos) },
             { value: "terminal", label: label("终端", counts.jobs) },
           ]}
@@ -243,6 +508,7 @@ export function RightPanel({ session }: { session: SessionInfo }) {
       </div>
       <div className="min-h-0 flex-1 border-t border-line">
         {tab === "changes" && <Changes session={session} />}
+        {tab === "git" && <GitTab session={session} />}
         {tab === "plan" && <Plan session={session} />}
         {tab === "terminal" && <TerminalTab session={session} />}
       </div>

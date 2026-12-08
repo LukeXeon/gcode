@@ -367,7 +367,7 @@ impl El {
 
     fn set_raw(&self, attr: &str, value: CFTypeRef) -> Result<(), i32> {
         let a = cfstr(attr);
-        let err = unsafe { AXUIElementSetAttributeValue(self.0, a.as_concrete_TypeRef(), value as *const c_void) };
+        let err = unsafe { AXUIElementSetAttributeValue(self.0, a.as_concrete_TypeRef(), value) };
         if err == kAXErrorSuccess {
             Ok(())
         } else {

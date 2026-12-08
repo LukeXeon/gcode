@@ -92,6 +92,41 @@ pub fn context(env: &ToolEnv) -> Outcome {
         }
     }
 
+    // Auto-detect project scripts & stack so the model doesn't burn a turn inspecting package.json/Cargo.toml.
+    let mut stack_notes = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(ws.join("package.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(scripts) = v.get("scripts").and_then(Value::as_object) {
+                let mut pairs: Vec<String> = scripts
+                    .iter()
+                    .take(12)
+                    .filter_map(|(k, val)| val.as_str().map(|cmd| format!("    {k}: {cmd}")))
+                    .collect();
+                pairs.sort();
+                if !pairs.is_empty() {
+                    stack_notes.push(format!("package.json scripts:\n{}", pairs.join("\n")));
+                }
+            }
+        }
+    }
+    for (marker, label) in [
+        ("Cargo.toml", "Rust (Cargo.toml)"),
+        ("src-tauri/Cargo.toml", "Tauri / Rust (src-tauri/Cargo.toml)"),
+        ("pyproject.toml", "Python (pyproject.toml)"),
+        ("go.mod", "Go (go.mod)"),
+        ("Makefile", "Makefile"),
+    ] {
+        if ws.join(marker).exists() {
+            stack_notes.push(label.to_string());
+        }
+    }
+    if !stack_notes.is_empty() {
+        out.push_str("\n## 项目技术栈与常用脚本\n");
+        for note in stack_notes {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+
     let mut found = false;
     for name in INSTRUCTION_FILES {
         let p = ws.join(name);
@@ -105,6 +140,32 @@ pub fn context(env: &ToolEnv) -> Outcome {
             if text.chars().count() > 12_000 {
                 out.push_str("…（内容过长已截断，需要时用 read 读取全文）\n");
             }
+        }
+    }
+    // Check 1-level subdirectories for nested AGENTS.md / CLAUDE.md files.
+    let mut nested = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(ws) {
+        for entry in rd.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let dname = entry.file_name().to_string_lossy().into_owned();
+            if matches!(dname.as_str(), ".git" | "node_modules" | "target" | "dist" | ".next") {
+                continue;
+            }
+            for name in ["AGENTS.md", "CLAUDE.md"] {
+                let p = entry.path().join(name);
+                if p.is_file() {
+                    nested.push(format!("{dname}/{name}"));
+                }
+            }
+        }
+    }
+    if !nested.is_empty() {
+        nested.sort();
+        out.push_str("\n## 子目录说明文件（修改对应目录前请 read）\n");
+        for n in nested {
+            out.push_str(&format!("  {n}\n"));
         }
     }
     let mut o = Outcome::ok(out);

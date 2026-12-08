@@ -361,7 +361,17 @@ pub async fn dispatch(
     let item_id = if shows_in_timeline(tool) { host.tool_started(&ctx, &view) } else { None };
     let started = Instant::now();
 
-    let outcome = run_tool(&env, tool, &args).await;
+    let mut outcome = run_tool(&env, tool, &args).await;
+
+    // OpenCode-style overflow spill: if a tool result exceeds MAX_RESULT_CHARS, save the full
+    // text to disk so the model can grep/read the exact lines instead of losing them forever.
+    if outcome.text.chars().count() > MAX_RESULT_CHARS {
+        let spill_note = spill_tool_output(&ctx.sid, tool, &outcome.text);
+        outcome.text = truncate_middle(&outcome.text, MAX_RESULT_CHARS);
+        if let Some(path) = spill_note {
+            outcome.text.push_str(&format!("\n\n（完整输出已保存到 {path}，可用 read/grep 精确定位）"));
+        }
+    }
 
     if shows_in_timeline(tool) {
         view.status = if outcome.background {
@@ -391,6 +401,16 @@ pub async fn dispatch(
         host.tool_updated(&ctx, item_id, &view);
     }
     outcome
+}
+
+/// Save oversized tool output to `~/.gcode/tool-outputs/<sid>/<ts>-<tool>.log`.
+fn spill_tool_output(sid: &str, tool: &str, full: &str) -> Option<String> {
+    let dir = crate::core::settings::tool_outputs_dir().join(sid);
+    std::fs::create_dir_all(&dir).ok()?;
+    let name = format!("{}-{}-{}.log", crate::core::types::now_ms(), tool, &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    let path = dir.join(name);
+    std::fs::write(&path, full.as_bytes()).ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 fn new_view(tool: &str, args: &Value, env: &ToolEnv) -> ToolCallView {

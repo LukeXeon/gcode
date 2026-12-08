@@ -75,7 +75,7 @@ pub fn glob(env: &ToolEnv, args: &Value) -> Outcome {
             hits.push((entry.path().to_path_buf(), mtime(entry.path())));
         }
     }
-    hits.sort_by(|a, b| b.1.cmp(&a.1));
+    hits.sort_by_key(|a| std::cmp::Reverse(a.1));
     let total = hits.len();
     let mut out = String::new();
     for (p, _) in hits.iter().take(300) {
@@ -258,7 +258,7 @@ pub fn grep(env: &ToolEnv, args: &Value) -> Outcome {
     let mut out = String::new();
     match mode {
         Mode::Files => {
-            file_hits.sort_by(|a, b| b.1.cmp(&a.1));
+            file_hits.sort_by_key(|a| std::cmp::Reverse(a.1));
             for (p, _, _) in file_hits.iter().take(head_limit) {
                 out.push_str(&p.to_string_lossy());
                 out.push('\n');

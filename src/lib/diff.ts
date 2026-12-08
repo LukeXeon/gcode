@@ -18,6 +18,7 @@ export interface DiffFile {
 }
 
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const GIT_META = /^(diff --git |index |new file mode |deleted file mode |old mode |new mode |rename from |rename to |similarity index |Binary files )/;
 
 export function parseUnifiedDiff(text: string): DiffFile[] {
   const files: DiffFile[] = [];
@@ -34,6 +35,12 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   if (lines.length && lines[lines.length - 1] === "") lines.pop();
   for (const raw of lines) {
+    if (GIT_META.test(raw)) {
+      if (raw.startsWith("Binary files ")) {
+        ensure().lines.push({ kind: "meta", text: raw, oldNo: null, newNo: null });
+      }
+      continue;
+    }
     if (raw.startsWith("--- ")) {
       cur = { oldPath: stripPrefix(raw.slice(4)), newPath: null, lines: [], additions: 0, deletions: 0 };
       files.push(cur);

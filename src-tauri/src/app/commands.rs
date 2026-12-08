@@ -105,6 +105,72 @@ pub async fn search_files(core: Core<'_>, workspace: String, query: String, limi
 }
 
 #[tauri::command]
+pub async fn get_git_status(workspace: String) -> R<GitStatusInfo> {
+    tauri::async_runtime::spawn_blocking(move || crate::app::files::git_status(std::path::Path::new(&workspace)))
+        .await
+        .map_err(e)
+}
+
+#[tauri::command]
+pub async fn get_git_diff(workspace: String, path: String, untracked: Option<bool>) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::app::files::git_diff(std::path::Path::new(&workspace), &path, untracked.unwrap_or(false))
+    })
+    .await
+    .map_err(e)
+}
+
+#[tauri::command]
+pub async fn git_stage_file(workspace: String, path: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::app::files::git_stage(std::path::Path::new(&workspace), &path))
+        .await
+        .map_err(e)?
+        .map_err(e)
+}
+
+#[tauri::command]
+pub async fn git_unstage_file(workspace: String, path: String) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::app::files::git_unstage(std::path::Path::new(&workspace), &path))
+        .await
+        .map_err(e)?
+        .map_err(e)
+}
+
+#[tauri::command]
+pub async fn git_discard_file(workspace: String, path: String, untracked: bool) -> R<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::app::files::git_discard(std::path::Path::new(&workspace), &path, untracked))
+        .await
+        .map_err(e)?
+        .map_err(e)
+}
+
+#[tauri::command]
+pub async fn git_commit_staged(workspace: String, message: String) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || crate::app::files::git_commit(std::path::Path::new(&workspace), &message))
+        .await
+        .map_err(e)?
+        .map_err(e)
+}
+
+#[tauri::command]
+pub fn run_shell_command(core: Core, session_id: String, command: String) -> R<JobInfo> {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return Err("命令不能为空".into());
+    }
+    let row = core.db.get_session(&session_id).map_err(e)?.ok_or_else(|| "会话不存在".to_string())?;
+    let cwd = row
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from(&row.workspace));
+    let timeout = std::time::Duration::from_secs(core.jobs.default_timeout_secs.load(std::sync::atomic::Ordering::Relaxed));
+    let job = core.jobs.spawn(core.inner().clone(), cmd, &session_id, &cwd, timeout, true)?;
+    Ok(job.info())
+}
+
+#[tauri::command]
 pub fn get_settings(core: Core) -> R<Settings> {
     Ok(core.settings.read().clone())
 }

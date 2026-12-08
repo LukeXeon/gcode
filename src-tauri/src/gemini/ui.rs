@@ -287,7 +287,7 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
     let mut md_parts: Vec<String> = Vec::new();
     for k in kids {
         let n = &k.node;
-        if n.role == "AXButton" && sel.collapsed_values.iter().any(|v| *v == n.value) {
+        if n.role == "AXButton" && sel.collapsed_values.contains(&n.value) {
             a.summary = Some(n.desc.clone());
             continue;
         }
@@ -330,7 +330,7 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
             continue;
         }
         if n.role == "AXGroup" {
-            if !n.desc.is_empty() && !sel.disclaimers.iter().any(|d| *d == n.desc) {
+            if !n.desc.is_empty() && !sel.disclaimers.contains(&n.desc) {
                 md_parts.push(n.desc.clone());
                 continue;
             }

@@ -98,10 +98,12 @@ pub fn revert_file(db: &Db, sid: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+type FileCacheMap = HashMap<PathBuf, (Instant, std::sync::Arc<Vec<String>>)>;
+
 /// Cached file lists per workspace for @-mention search.
 #[derive(Default)]
 pub struct FileIndex {
-    cache: Mutex<HashMap<PathBuf, (Instant, std::sync::Arc<Vec<String>>)>>,
+    cache: Mutex<FileCacheMap>,
 }
 
 impl FileIndex {
@@ -154,6 +156,188 @@ impl FileIndex {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.len().cmp(&b.1.len())));
         scored.into_iter().take(limit).map(|(_, f)| f.clone()).collect()
     }
+}
+
+fn run_git(workspace: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Inspect workspace git branch, ahead/behind counts, worktrees and porcelain status.
+pub fn git_status(workspace: &Path) -> crate::core::types::GitStatusInfo {
+    use crate::core::types::{GitFileStatus, GitStatusInfo};
+    let Some(raw) = run_git(workspace, &["status", "--porcelain=v1", "-b", "--untracked-files=normal"]) else {
+        return GitStatusInfo { is_repo: false, branch: None, ahead: 0, behind: 0, files: vec![], worktrees: vec![] };
+    };
+    let mut branch = None;
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let mut files = Vec::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            // Formats: `main...origin/main [ahead 1, behind 2]` or `HEAD (no branch)` or `No commits yet on main`
+            let head = rest.split("...").next().unwrap_or(rest);
+            let b = head.strip_prefix("No commits yet on ").unwrap_or(head).trim();
+            if !b.is_empty() {
+                branch = Some(b.to_string());
+            }
+            if let (Some(l), Some(r)) = (rest.find('['), rest.rfind(']')) {
+                for part in rest[l + 1..r].split(',') {
+                    let p = part.trim();
+                    if let Some(n) = p.strip_prefix("ahead ") {
+                        ahead = n.trim().parse().unwrap_or(0);
+                    } else if let Some(n) = p.strip_prefix("behind ") {
+                        behind = n.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            continue;
+        }
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let mut p = line[3..].trim();
+        if let Some((_, dst)) = p.split_once(" -> ") {
+            p = dst;
+        }
+        let p = p.trim_matches('"').to_string();
+        let x = code.as_bytes()[0];
+        let untracked = code == "??";
+        let staged = !untracked && x != b' ' && x != b'!';
+        files.push(GitFileStatus {
+            path: p,
+            status: code.to_string(),
+            staged,
+            untracked,
+        });
+        if files.len() >= 500 {
+            break;
+        }
+    }
+    let worktrees = git_worktrees(workspace);
+    GitStatusInfo { is_repo: true, branch, ahead, behind, files, worktrees }
+}
+
+fn git_worktrees(workspace: &Path) -> Vec<crate::core::types::GitWorktree> {
+    use crate::core::types::GitWorktree;
+    let Some(raw) = run_git(workspace, &["worktree", "list", "--porcelain"]) else { return vec![] };
+    let mut out = Vec::new();
+    let mut path = None;
+    let mut head = String::new();
+    let mut branch = None;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            if let Some(p) = path.take() {
+                out.push(GitWorktree { path: p, branch: branch.take(), head: std::mem::take(&mut head) });
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(p.trim().to_string());
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            head = h.trim().chars().take(8).collect();
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            branch = Some(b.trim().strip_prefix("refs/heads/").unwrap_or(b.trim()).to_string());
+        }
+    }
+    if let Some(p) = path.take() {
+        out.push(GitWorktree { path: p, branch: branch.take(), head });
+    }
+    out
+}
+
+fn run_git_checked(workspace: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("{}", if err.is_empty() { "git 命令执行失败".to_string() } else { err })
+    }
+}
+
+pub fn git_stage(workspace: &Path, rel_path: &str) -> Result<()> {
+    let abs = workspace.join(rel_path);
+    if !crate::core::paths::is_inside(&abs, workspace) {
+        anyhow::bail!("路径超出工作区范围");
+    }
+    run_git_checked(workspace, &["add", "--", rel_path])?;
+    Ok(())
+}
+
+pub fn git_unstage(workspace: &Path, rel_path: &str) -> Result<()> {
+    let abs = workspace.join(rel_path);
+    if !crate::core::paths::is_inside(&abs, workspace) {
+        anyhow::bail!("路径超出工作区范围");
+    }
+    if run_git_checked(workspace, &["restore", "--staged", "--", rel_path]).is_err() {
+        run_git_checked(workspace, &["reset", "HEAD", "--", rel_path])?;
+    }
+    Ok(())
+}
+
+pub fn git_discard(workspace: &Path, rel_path: &str, untracked: bool) -> Result<()> {
+    let abs = workspace.join(rel_path);
+    if !crate::core::paths::is_inside(&abs, workspace) {
+        anyhow::bail!("路径超出工作区范围");
+    }
+    if untracked {
+        if abs.is_dir() {
+            std::fs::remove_dir_all(&abs)?;
+        } else if abs.exists() {
+            std::fs::remove_file(&abs)?;
+        }
+        return Ok(());
+    }
+    if run_git_checked(workspace, &["restore", "--worktree", "--", rel_path]).is_err() {
+        run_git_checked(workspace, &["checkout", "--", rel_path])?;
+    }
+    Ok(())
+}
+
+pub fn git_commit(workspace: &Path, message: &str) -> Result<String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        anyhow::bail!("提交说明不能为空");
+    }
+    run_git_checked(workspace, &["commit", "-m", msg])
+}
+
+/// Compute unified diff for a single workspace-relative path against HEAD (or empty for untracked files).
+pub fn git_diff(workspace: &Path, rel_path: &str, untracked: bool) -> String {
+    if untracked {
+        let abs = workspace.join(rel_path);
+        if !crate::core::paths::is_inside(&abs, workspace) {
+            return String::new();
+        }
+        return match std::fs::read(&abs) {
+            Ok(bytes) => {
+                if bytes.iter().take(8192).any(|b| *b == 0) {
+                    format!("Binary file {rel_path} ({} bytes)", bytes.len())
+                } else {
+                    let text = String::from_utf8_lossy(&bytes);
+                    unified_diff("", &text, rel_path).text
+                }
+            }
+            Err(_) => String::new(),
+        };
+    }
+    run_git(workspace, &["diff", "HEAD", "--", rel_path])
+        .or_else(|| run_git(workspace, &["diff", "--", rel_path]))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

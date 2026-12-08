@@ -50,7 +50,7 @@ pub struct Job {
 }
 
 impl Job {
-    fn info(&self) -> JobInfo {
+    pub fn info(&self) -> JobInfo {
         let s = self.state.lock();
         JobInfo {
             job_id: self.id.clone(),
@@ -463,9 +463,11 @@ pub async fn bash(env: &ToolEnv, args: &Value) -> Outcome {
     wait_job(&job, wait).await;
     let running = job.running();
     let output = take_model_output(&job);
-    let mut o = Outcome::default();
-    o.job_id = Some(job.id.clone());
-    o.output = Some(job.output_from(0).0);
+    let mut o = Outcome {
+        job_id: Some(job.id.clone()),
+        output: Some(job.output_from(0).0),
+        ..Default::default()
+    };
     if running {
         o.background = true;
         o.text = if background {
@@ -504,9 +506,11 @@ pub async fn bash_output(env: &ToolEnv, args: &Value) -> Outcome {
         .unwrap_or(Duration::from_secs(10));
     wait_job(&job, wait).await;
     let output = take_model_output(&job);
-    let mut o = Outcome::default();
-    o.job_id = Some(job.id.clone());
-    o.summary = Some(format!("读取 {} 的输出", job.id));
+    let mut o = Outcome {
+        job_id: Some(job.id.clone()),
+        summary: Some(format!("读取 {} 的输出", job.id)),
+        ..Default::default()
+    };
     let running = job.running();
     o.background = running;
     o.exit_code = job.state.lock().exit_code;

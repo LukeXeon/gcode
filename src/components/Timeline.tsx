@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   ArrowDown,
@@ -6,6 +7,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Copy,
   FilePen,
   FilePlus,
   FileText,
@@ -13,6 +15,7 @@ import {
   FolderTree,
   Info,
   ListChecks,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -32,7 +35,7 @@ import { diffStats } from "../lib/diff";
 import { clock, duration, isActive, relPath, TURN_STATUS_LABEL } from "../lib/format";
 import { api, errorText } from "../lib/ipc";
 import { cn, mod } from "../lib/utils";
-import { setUi, useApp } from "../store/app";
+import { sendMessage, setUi, useApp } from "../store/app";
 import { AnsiOutput, DiffView } from "./DiffView";
 import { Markdown } from "./Markdown";
 import { Button, Confirm, Pill, Spinner } from "./ui";
@@ -286,9 +289,48 @@ function Notice({ level, text }: { level: "info" | "warning" | "error"; text: st
   );
 }
 
-function TurnDivider({ turn, onRewind }: { turn: TurnInfo; onRewind: () => void }) {
+function AssistantBlock({ markdown, streaming }: { markdown: string; streaming: boolean }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard.writeText(markdown).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <div className="group py-1">
+      <Markdown text={markdown} streaming={streaming} />
+      {!streaming && markdown.trim().length > 0 && (
+        <div className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+          <button
+            type="button"
+            onClick={copy}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-subtle hover:bg-hover hover:text-fg"
+            title="复制 Markdown 原文"
+          >
+            {copied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}
+            {copied ? "已复制" : "复制"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TurnDivider({
+  turn,
+  toolCount,
+  onRewind,
+  onRetry,
+}: {
+  turn: TurnInfo;
+  toolCount: number;
+  onRewind: () => void;
+  onRetry?: () => void;
+}) {
   const active = isActive(turn.status);
   const end = turn.endedAt ?? (active ? Date.now() : null);
+  const canRetry = !active && (turn.status === "error" || turn.status === "stopped" || turn.status === "interrupted") && Boolean(turn.userText.trim());
   return (
     <div className="group flex items-center gap-2 pt-5 text-[11px] text-subtle">
       <span className="font-medium">#{turn.index}</span>
@@ -303,9 +345,15 @@ function TurnDivider({ turn, onRewind }: { turn: TurnInfo; onRewind: () => void 
       >
         · {TURN_STATUS_LABEL[turn.status]}
       </span>
+      {toolCount > 0 && <span>· {toolCount} 次工具</span>}
       {end && !active && <span>· {duration(end - turn.startedAt)}</span>}
       {turn.rewound && <Pill>已回滚</Pill>}
       <div className="h-px flex-1 bg-line" />
+      {canRetry && onRetry && (
+        <button type="button" onClick={onRetry} className="flex items-center gap-1 opacity-0 transition-opacity hover:text-fg group-hover:opacity-100" title="重新发送这一轮消息">
+          <RefreshCw className="size-3" /> 重试
+        </button>
+      )}
       {!turn.rewound && !active && (
         <button type="button" onClick={onRewind} className="flex items-center gap-1 opacity-0 transition-opacity hover:text-fg group-hover:opacity-100" title="把文件恢复到这一轮开始之前">
           <RotateCcw className="size-3" /> 回滚到此轮之前
@@ -315,7 +363,16 @@ function TurnDivider({ turn, onRewind }: { turn: TurnInfo; onRewind: () => void 
   );
 }
 
+const MAX_ATTACHMENT_CACHE = 60;
 const attachmentDataCache = new Map<string, string>();
+
+function cacheAttachment(path: string, url: string) {
+  if (attachmentDataCache.size >= MAX_ATTACHMENT_CACHE) {
+    const oldest = attachmentDataCache.keys().next().value;
+    if (oldest !== undefined) attachmentDataCache.delete(oldest);
+  }
+  attachmentDataCache.set(path, url);
+}
 
 function AttachmentThumb({ img, onPreview }: { img: ImageAttachment; onPreview: (src: string, name: string) => void }) {
   const [src, setSrc] = useState<string | null>(() => attachmentDataCache.get(img.path) ?? null);
@@ -333,7 +390,7 @@ function AttachmentThumb({ img, onPreview }: { img: ImageAttachment; onPreview: 
       .then((url) => {
         if (!alive) return;
         if (url) {
-          attachmentDataCache.set(img.path, url);
+          cacheAttachment(img.path, url);
           setSrc(url);
         } else {
           setFailed(true);
@@ -395,6 +452,29 @@ function UserBubble({
   );
 }
 
+function VirtualBlocks({ blocks, scroller }: { blocks: ReactNode[]; scroller: React.RefObject<HTMLDivElement | null> }) {
+  const virtualizer = useVirtualizer({
+    count: blocks.length,
+    getScrollElement: () => scroller.current,
+    estimateSize: () => 220,
+    overscan: 6,
+  });
+  return (
+    <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+      {virtualizer.getVirtualItems().map((v) => (
+        <div
+          key={v.key}
+          data-index={v.index}
+          ref={virtualizer.measureElement}
+          style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${v.start}px)` }}
+        >
+          {blocks[v.index]}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function Timeline({ session }: { session: SessionInfo }) {
   const data = useApp((s) => s.data[session.id]);
   const home = useApp((s) => s.homeDir);
@@ -419,6 +499,15 @@ export function Timeline({ session }: { session: SessionInfo }) {
     [data?.jobs],
   );
   const items = data?.items ?? [];
+  const toolCounts = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const it of items) {
+      if (it.turnId !== null && it.data.type === "toolCall") {
+        m.set(it.turnId, (m.get(it.turnId) ?? 0) + 1);
+      }
+    }
+    return m;
+  }, [items]);
   const lastActiveTurn = useMemo(() => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status)), [data?.turns]);
 
   useLayoutEffect(() => {
@@ -460,7 +549,15 @@ export function Timeline({ session }: { session: SessionInfo }) {
       groupTurn = it.turnId !== null ? turns.get(it.turnId) : undefined;
       if (groupTurn) {
         const t = groupTurn;
-        group.push(<TurnDivider key={`d${t.id}`} turn={t} onRewind={() => setRewindTurn(t)} />);
+        group.push(
+          <TurnDivider
+            key={`d${t.id}`}
+            turn={t}
+            toolCount={toolCounts.get(t.id) ?? 0}
+            onRewind={() => setRewindTurn(t)}
+            onRetry={() => void sendMessage(session.id, t.userText)}
+          />,
+        );
       }
     }
     const d = it.data;
@@ -470,11 +567,7 @@ export function Timeline({ session }: { session: SessionInfo }) {
         group.push(<UserBubble key={it.id} text={d.text} images={d.images} onPreview={(src, name) => setPreviewImg({ src, name })} />);
         break;
       case "assistantMessage":
-        group.push(
-          <div key={it.id} className="py-1">
-            <Markdown text={d.markdown} streaming={d.partial && active} />
-          </div>,
-        );
+        group.push(<AssistantBlock key={it.id} markdown={d.markdown} streaming={d.partial && active} />);
         break;
       case "progress":
         group.push(<ProgressLine key={it.id} title={d.title} steps={d.steps} active={active} />);
@@ -512,6 +605,8 @@ export function Timeline({ session }: { session: SessionInfo }) {
             </div>
           ) : items.length === 0 ? (
             <EmptySession session={session} />
+          ) : items.length >= 40 && blocks.length >= 10 ? (
+            <VirtualBlocks blocks={blocks} scroller={scroller} />
           ) : (
             blocks
           )}

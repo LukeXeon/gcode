@@ -133,12 +133,19 @@ export function Composer({ session }: { session: SessionInfo }) {
   const [sugs, setSugs] = useState<Suggestion[]>([]);
   const [sel, setSel] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const histIdx = useRef<number>(-1);
+  const savedBeforeHist = useRef<string>("");
 
+  const history = useMemo(
+    () => (data?.turns ?? []).map((t) => t.userText.trim()).filter(Boolean),
+    [data?.turns],
+  );
   const activeTurn = useMemo(() => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status) && t.status !== "queued"), [data?.turns]);
   const queued = (data?.turns ?? []).filter((t) => t.status === "queued").length;
   const pending = (data?.items ?? []).filter((i) => i.data.type === "approval" && i.data.state === "pending");
 
   useEffect(() => {
+    histIdx.current = -1;
     ta.current?.focus();
   }, [focusTick, session.id]);
 
@@ -180,6 +187,10 @@ export function Composer({ session }: { session: SessionInfo }) {
       const cmds: Suggestion[] = [
         { key: "new", label: "/new", hint: "新建会话", apply: () => runCommand(() => setUi({ dialog: "newSession" })) },
         { key: "stop", label: "/stop", hint: "停止当前轮次", apply: () => runCommand(() => api.stop(session.id).then(() => undefined)) },
+        { key: "git", label: "/git", hint: "查看工作区 Git 改动", apply: () => runCommand(() => setUi({ right: true, rightTab: "git" })) },
+        { key: "changes", label: "/changes", hint: "查看本会话改动", apply: () => runCommand(() => setUi({ right: true, rightTab: "changes" })) },
+        { key: "plan", label: "/plan", hint: "查看任务计划", apply: () => runCommand(() => setUi({ right: true, rightTab: "plan" })) },
+        { key: "terminal", label: "/terminal", hint: "查看后台终端", apply: () => runCommand(() => setUi({ right: true, rightTab: "terminal" })) },
         { key: "settings", label: "/settings", hint: "打开设置", apply: () => runCommand(() => setUi({ dialog: "settings" })) },
         {
           key: "rewind",
@@ -302,6 +313,7 @@ export function Composer({ session }: { session: SessionInfo }) {
 
   const submit = () => {
     if (!draft.trim() && images.length === 0) return;
+    histIdx.current = -1;
     void sendMessage(session.id, draft, images);
   };
 
@@ -326,6 +338,43 @@ export function Composer({ session }: { session: SessionInfo }) {
       if (e.key === "Escape") {
         e.preventDefault();
         setSugs([]);
+        return;
+      }
+    }
+    // Prompt history navigation (Codex / OpenCode / shell-like ↑ / ↓ when on first/last line).
+    if (e.key === "ArrowUp" && !e.shiftKey && !mod(e) && history.length > 0) {
+      const el = e.currentTarget;
+      const onFirstLine = !draft.slice(0, el.selectionStart).includes("\n");
+      if (onFirstLine && (draft === "" || el.selectionStart === 0 || histIdx.current >= 0)) {
+        e.preventDefault();
+        if (histIdx.current < 0) {
+          savedBeforeHist.current = draft;
+          histIdx.current = history.length - 1;
+        } else if (histIdx.current > 0) {
+          histIdx.current -= 1;
+        }
+        const next = history[histIdx.current] ?? "";
+        setDraft(session.id, next);
+        requestAnimationFrame(() => el.setSelectionRange(next.length, next.length));
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" && !e.shiftKey && !mod(e) && histIdx.current >= 0) {
+      const el = e.currentTarget;
+      const onLastLine = !draft.slice(el.selectionEnd).includes("\n");
+      if (onLastLine) {
+        e.preventDefault();
+        if (histIdx.current < history.length - 1) {
+          histIdx.current += 1;
+          const next = history[histIdx.current] ?? "";
+          setDraft(session.id, next);
+          requestAnimationFrame(() => el.setSelectionRange(next.length, next.length));
+        } else {
+          histIdx.current = -1;
+          const prev = savedBeforeHist.current;
+          setDraft(session.id, prev);
+          requestAnimationFrame(() => el.setSelectionRange(prev.length, prev.length));
+        }
         return;
       }
     }

@@ -3,6 +3,7 @@ import { toast } from "sonner";
 
 import type { ChangedFile } from "../bindings/ChangedFile";
 import type { GeminiStatus } from "../bindings/GeminiStatus";
+import type { GitStatusInfo } from "../bindings/GitStatusInfo";
 import type { ImageInput } from "../bindings/ImageInput";
 import type { JobInfo } from "../bindings/JobInfo";
 import type { PermissionMode } from "../bindings/PermissionMode";
@@ -24,7 +25,7 @@ export interface SessionData {
   jobOutput: Record<string, string>;
 }
 
-export type RightTab = "changes" | "plan" | "terminal";
+export type RightTab = "changes" | "git" | "plan" | "terminal";
 export type Dialog = null | "newSession" | "settings" | "palette";
 
 export interface UiState {
@@ -59,6 +60,7 @@ export interface AppState {
   data: Record<string, SessionData>;
   drafts: Record<string, string>;
   draftImages: Record<string, DraftImage[]>;
+  gitStatus: Record<string, GitStatusInfo>;
   ui: UiState;
 }
 
@@ -137,6 +139,7 @@ export const useApp = create<AppState>(() => ({
   data: {},
   drafts: {},
   draftImages: {},
+  gitStatus: {},
   ui: {
     sidebar: true,
     right: true,
@@ -185,6 +188,16 @@ export function setDraftImages(sid: string, imgs: DraftImage[]) {
   set((s) => ({ draftImages: { ...s.draftImages, [sid]: imgs } }));
 }
 
+export async function refreshGitStatus(workspace: string): Promise<void> {
+  if (!workspace) return;
+  try {
+    const info = await api.gitStatus(workspace);
+    set((s) => ({ gitStatus: { ...s.gitStatus, [workspace]: info } }));
+  } catch {
+    // Ignore transient git lookup failures.
+  }
+}
+
 function fail(prefix: string) {
   return (e: unknown) => {
     toast.error(`${prefix}：${errorText(e)}`);
@@ -209,14 +222,24 @@ export async function init(): Promise<void> {
           return { sessions, data, currentId };
         }),
       ),
-      events.turnUpdated((t) => patchData(t.sessionId, (d) => ({ turns: upsertTurn(d.turns, t) }))),
+      events.turnUpdated((t) => {
+        patchData(t.sessionId, (d) => ({ turns: upsertTurn(d.turns, t) }));
+        if (t.status === "done" || t.status === "stopped" || t.status === "error") {
+          const ws = get().sessions[t.sessionId]?.workspace;
+          if (ws) void refreshGitStatus(ws);
+        }
+      }),
       events.itemUpserted((i) => patchData(i.sessionId, (d) => ({ items: upsertItem(d.items, i) }))),
       events.todos((e) => patchData(e.sessionId, () => ({ todos: e.todos }))),
       events.jobs((e) => patchData(e.sessionId, () => ({ jobs: e.jobs }))),
       events.jobOutput((e) =>
         patchData(e.sessionId, (d) => ({ jobOutput: { ...d.jobOutput, [e.jobId]: appendOutput(d.jobOutput[e.jobId], e.chunk) } })),
       ),
-      events.changedFiles((e) => patchData(e.sessionId, () => ({ changedFiles: e.files }))),
+      events.changedFiles((e) => {
+        patchData(e.sessionId, () => ({ changedFiles: e.files }));
+        const ws = get().sessions[e.sessionId]?.workspace;
+        if (ws) void refreshGitStatus(ws);
+      }),
       events.geminiStatus((g) => set({ gemini: g })),
     ]);
   }
@@ -226,7 +249,11 @@ export async function init(): Promise<void> {
     for (const s of b.sessions) sessions[s.id] = s;
     const first = sortedSessions(sessions)[0]?.id ?? null;
     set({ ready: true, version: b.version, homeDir: b.homeDir, settings: b.settings, gemini: b.gemini, sessions, currentId: first });
-    if (first) await loadTimeline(first);
+    if (first) {
+      await loadTimeline(first);
+      const ws = sessions[first]?.workspace;
+      if (ws) void refreshGitStatus(ws);
+    }
   } catch (e) {
     set({ ready: true, bootError: errorText(e) });
   }
@@ -248,6 +275,8 @@ export async function selectSession(sid: string | null): Promise<void> {
   set({ currentId: sid });
   setUi({ selectedFile: null, selectedJob: null });
   if (sid && !get().data[sid]?.loaded) await loadTimeline(sid);
+  const ws = sid ? get().sessions[sid]?.workspace : undefined;
+  if (ws) void refreshGitStatus(ws);
   setUi({ focusComposer: Date.now() });
 }
 

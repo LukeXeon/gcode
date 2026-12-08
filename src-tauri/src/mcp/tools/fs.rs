@@ -166,6 +166,31 @@ pub fn read(env: &ToolEnv, args: &Value) -> Outcome {
     o
 }
 
+/// Fast, zero-network syntax diagnostics run right after `write`/`edit` so the model
+/// catches broken JSON or shell scripts on the spot without burning an extra tool turn.
+fn quick_syntax_diagnostic(path: &Path, content: &str) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "json" => serde_json::from_str::<Value>(content)
+            .err()
+            .map(|e| format!("JSON 语法错误：{e}")),
+        "sh" | "bash" => {
+            let out = std::process::Command::new("/bin/bash")
+                .arg("-n")
+                .arg(path)
+                .output()
+                .ok()?;
+            if out.status.success() {
+                None
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                (!err.is_empty()).then(|| format!("Shell 语法错误：\n{err}"))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn write_file(env: &ToolEnv, path: &Path, content: &str) -> Result<(), String> {
     env.host.checkpoint(&env.ctx, path);
     if let Some(dir) = path.parent() {
@@ -203,10 +228,14 @@ pub fn write(env: &ToolEnv, args: &Value) -> Outcome {
     }
     let lines = content.lines().count();
     let diff = unified_diff(old.as_deref().unwrap_or(""), content, &rel);
-    let mut o = Outcome::ok(match &old {
+    let mut msg = match &old {
         Some(_) => format!("已覆盖 {}（{lines} 行，+{} -{}）。", path.display(), diff.additions, diff.deletions),
         None => format!("已新建 {}（{lines} 行）。", path.display()),
-    });
+    };
+    if let Some(diag) = quick_syntax_diagnostic(&path, content) {
+        msg.push_str(&format!("\n\n【语法诊断警告】{diag}"));
+    }
+    let mut o = Outcome::ok(msg);
     o.summary = Some(match &old {
         Some(_) => format!("写入 {rel}（+{} -{}）", diff.additions, diff.deletions),
         None => format!("新建 {rel}（{lines} 行）"),
@@ -220,6 +249,159 @@ struct EditSpec {
     old: String,
     new: String,
     all: bool,
+}
+
+/// Split text into lines preserving line endings (`\r\n` or `\n`).
+fn split_lines_keep_eol(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return vec![];
+    }
+    s.split_inclusive('\n').collect()
+}
+
+fn strip_eol(line: &str) -> &str {
+    line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line)
+}
+
+fn common_indent(lines: &[&str]) -> String {
+    let mut min_ws: Option<&str> = None;
+    for l in lines {
+        let bare = strip_eol(l);
+        if bare.trim().is_empty() {
+            continue;
+        }
+        let ws_len = bare.len() - bare.trim_start_matches([' ', '\t']).len();
+        let ws = &bare[..ws_len];
+        min_ws = match min_ws {
+            None => Some(ws),
+            Some(cur) => {
+                let common_len = cur
+                    .bytes()
+                    .zip(ws.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                Some(&cur[..common_len])
+            }
+        };
+    }
+    min_ws.unwrap_or("").to_string()
+}
+
+/// Level 2 fallback (OpenCode-style): match ignoring trailing horizontal whitespace on each line.
+fn replace_trimmed_end(content: &str, old: &str, new: &str, all: bool) -> Option<Result<String, String>> {
+    let c_lines = split_lines_keep_eol(content);
+    let o_lines = split_lines_keep_eol(old);
+    if o_lines.is_empty() || o_lines.len() > c_lines.len() {
+        return None;
+    }
+    let o_norm: Vec<&str> = o_lines.iter().map(|l| strip_eol(l).trim_end()).collect();
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + o_lines.len() <= c_lines.len() {
+        let hit = o_norm
+            .iter()
+            .enumerate()
+            .all(|(k, want)| strip_eol(c_lines[i + k]).trim_end() == *want);
+        if hit {
+            matches.push(i);
+            i += o_lines.len();
+        } else {
+            i += 1;
+        }
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() > 1 && !all {
+        return Some(Err(format!(
+            "old_string 在文件中出现了 {} 次（忽略行尾空白后）。请在 old_string 里多带一些上下文使其唯一，或者设置 replace_all=true 替换全部。",
+            matches.len()
+        )));
+    }
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let new_has_eol = new.ends_with('\n');
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    let to_apply: &[usize] = if all { &matches } else { &matches[..1] };
+    for &start in to_apply {
+        for l in &c_lines[cursor..start] {
+            out.push_str(l);
+        }
+        let last_matched = c_lines[start + o_lines.len() - 1];
+        let matched_had_eol = last_matched.ends_with('\n');
+        out.push_str(new);
+        if matched_had_eol && !new_has_eol {
+            out.push_str(eol);
+        }
+        cursor = start + o_lines.len();
+    }
+    for l in &c_lines[cursor..] {
+        out.push_str(l);
+    }
+    Some(Ok(out))
+}
+
+/// Level 3 fallback (OpenCode-style): indentation-flexible unique block match for multi-line edits.
+/// Re-indents `new` to match the target block's original base indentation.
+fn replace_indent_flexible(content: &str, old: &str, new: &str) -> Option<String> {
+    let o_lines = split_lines_keep_eol(old);
+    let non_empty_count = o_lines.iter().filter(|l| !strip_eol(l).trim().is_empty()).count();
+    if o_lines.len() < 2 || non_empty_count < 2 {
+        return None;
+    }
+    let c_lines = split_lines_keep_eol(content);
+    if o_lines.len() > c_lines.len() {
+        return None;
+    }
+    let o_base = common_indent(&o_lines);
+    let o_rel: Vec<&str> = o_lines
+        .iter()
+        .map(|l| {
+            let b = strip_eol(l);
+            b.strip_prefix(o_base.as_str()).unwrap_or(b).trim_end()
+        })
+        .collect();
+    let mut hits: Vec<(usize, String)> = Vec::new();
+    for i in 0..=c_lines.len() - o_lines.len() {
+        let window = &c_lines[i..i + o_lines.len()];
+        let w_base = common_indent(window);
+        let ok = window.iter().enumerate().all(|(k, l)| {
+            let b = strip_eol(l);
+            b.strip_prefix(w_base.as_str()).unwrap_or(b).trim_end() == o_rel[k]
+        });
+        if ok {
+            hits.push((i, w_base));
+            if hits.len() > 1 {
+                return None; // Ambiguous — refuse fuzzy indent match.
+            }
+        }
+    }
+    let (start, target_base) = hits.into_iter().next()?;
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let n_lines = split_lines_keep_eol(new);
+    let n_base = common_indent(&n_lines);
+    let mut reindented = String::new();
+    for (idx, l) in n_lines.iter().enumerate() {
+        let bare = strip_eol(l);
+        if !bare.trim().is_empty() {
+            reindented.push_str(&target_base);
+            reindented.push_str(bare.strip_prefix(n_base.as_str()).unwrap_or(bare));
+        }
+        let is_last = idx + 1 == n_lines.len();
+        let last_had_eol = c_lines[start + o_lines.len() - 1].ends_with('\n');
+        if !is_last || l.ends_with('\n') || last_had_eol {
+            reindented.push_str(eol);
+        }
+    }
+    let mut out = String::with_capacity(content.len());
+    for l in &c_lines[..start] {
+        out.push_str(l);
+    }
+    out.push_str(&reindented);
+    for l in &c_lines[start + o_lines.len()..] {
+        out.push_str(l);
+    }
+    Some(out)
 }
 
 /// Apply one replacement to `content`, returning the new content.
@@ -239,32 +421,42 @@ fn apply_edit(content: &str, spec: &EditSpec) -> Result<String, String> {
         new = new.replace('\n', "\r\n");
         count = content.matches(&old).count();
     }
-    if count == 0 {
-        let first = spec.old.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-        let hint = if first.is_empty() {
+    if count > 0 {
+        if count > 1 && !spec.all {
+            return Err(format!(
+                "old_string 在文件中出现了 {count} 次。请在 old_string 里多带一些上下文使其唯一，或者设置 replace_all=true 替换全部。"
+            ));
+        }
+        return Ok(if spec.all { content.replace(&old, &new) } else { content.replacen(&old, &new, 1) });
+    }
+    // Level 2: ignore trailing whitespace differences per line.
+    if let Some(res) = replace_trimmed_end(content, &old, &new, spec.all) {
+        return res;
+    }
+    // Level 3: indentation-flexible unique block match for multi-line edits.
+    if !spec.all {
+        if let Some(updated) = replace_indent_flexible(content, &old, &new) {
+            return Ok(updated);
+        }
+    }
+    let first = spec.old.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let hint = if first.is_empty() {
+        String::new()
+    } else {
+        let hits: Vec<String> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.trim() == first || (first.len() > 8 && l.contains(first)))
+            .take(3)
+            .map(|(i, l)| format!("  第 {} 行：{}", i + 1, l))
+            .collect();
+        if hits.is_empty() {
             String::new()
         } else {
-            let hits: Vec<String> = content
-                .lines()
-                .enumerate()
-                .filter(|(_, l)| l.trim() == first || (first.len() > 8 && l.contains(first)))
-                .take(3)
-                .map(|(i, l)| format!("  第 {} 行：{}", i + 1, l))
-                .collect();
-            if hits.is_empty() {
-                String::new()
-            } else {
-                format!("\n与 old_string 第一行相近的位置（注意缩进和空白是否一致）：\n{}", hits.join("\n"))
-            }
-        };
-        return Err(format!("在文件中找不到 old_string。请重新 read 文件，确认原文（包括缩进、空白和换行）后再试。{hint}"));
-    }
-    if count > 1 && !spec.all {
-        return Err(format!(
-            "old_string 在文件中出现了 {count} 次。请在 old_string 里多带一些上下文使其唯一，或者设置 replace_all=true 替换全部。"
-        ));
-    }
-    Ok(if spec.all { content.replace(&old, &new) } else { content.replacen(&old, &new, 1) })
+            format!("\n与 old_string 第一行相近的位置（注意缩进和空白是否一致）：\n{}", hits.join("\n"))
+        }
+    };
+    Err(format!("在文件中找不到 old_string。请重新 read 文件，确认原文（包括缩进、空白和换行）后再试。{hint}"))
 }
 
 /// A few numbered lines around the first changed region of `new`, so the model sees the result.
@@ -317,13 +509,17 @@ fn edit_common(env: &ToolEnv, args: &Value, specs: Vec<EditSpec>) -> Outcome {
         return Outcome::err(e);
     }
     let diff = unified_diff(&original, &content, &rel);
-    let mut o = Outcome::ok(format!(
+    let mut msg = format!(
         "已修改 {}（+{} -{}）。修改后的相关片段：\n{}",
         path.display(),
         diff.additions,
         diff.deletions,
         snippet_around_change(&original, &content)
-    ));
+    );
+    if let Some(diag) = quick_syntax_diagnostic(&path, &content) {
+        msg.push_str(&format!("\n【语法诊断警告】{diag}"));
+    }
+    let mut o = Outcome::ok(msg);
     o.summary = Some(format!("编辑 {rel}（+{} -{}）", diff.additions, diff.deletions));
     o.diff = Some(diff.text);
     o.file_path = Some(path.to_string_lossy().into_owned());
@@ -447,6 +643,26 @@ mod tests {
         assert_eq!(apply_edit(crlf, &EditSpec { old: "line1\nline2".into(), new: "l1\nl2".into(), all: false }).unwrap(), "l1\r\nl2\r\n");
         let e = apply_edit("    let x = 1;\n", &EditSpec { old: "let x = 2;".into(), new: "y".into(), all: false }).unwrap_err();
         assert!(e.contains("找不到"));
+        // Level 2: trailing whitespace tolerance
+        let trailing = "fn foo() {   \n    bar();\n}\n";
+        assert_eq!(
+            apply_edit(trailing, &EditSpec { old: "fn foo() {\n    bar();".into(), new: "fn foo() {\n    baz();".into(), all: false }).unwrap(),
+            "fn foo() {\n    baz();\n}\n"
+        );
+        // Level 3: indentation-flexible unique block match preserves target indentation
+        let indented = "mod a {\n    fn hi() {\n        println!(\"a\");\n    }\n}\n";
+        assert_eq!(
+            apply_edit(
+                indented,
+                &EditSpec {
+                    old: "fn hi() {\n    println!(\"a\");\n}".into(),
+                    new: "fn hi() {\n    println!(\"b\");\n}".into(),
+                    all: false,
+                }
+            )
+            .unwrap(),
+            "mod a {\n    fn hi() {\n        println!(\"b\");\n    }\n}\n"
+        );
     }
 
     #[test]

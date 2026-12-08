@@ -35,4 +35,11 @@ describe("parseUnifiedDiff", () => {
   it("handles empty input", () => {
     expect(parseUnifiedDiff("")).toEqual([]);
   });
+
+  it("ignores git diff metadata headers", () => {
+    const g = `diff --git a/foo.ts b/foo.ts\nindex 1234567..89abcdef 100644\n--- a/foo.ts\n+++ b/foo.ts\n@@ -1 +1 @@\n-old\n+new\n`;
+    const [f] = parseUnifiedDiff(g);
+    expect(f.oldPath).toBe("foo.ts");
+    expect(f.lines.map((l) => l.kind)).toEqual(["hunk", "del", "add"]);
+  });
 });

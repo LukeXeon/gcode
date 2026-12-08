@@ -1,17 +1,22 @@
-import { useState } from "react";
-import { AlertTriangle, FolderOpen, PanelLeft, PanelRight } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle, FolderOpen, GitBranch, PanelLeft, PanelRight } from "lucide-react";
 
 import type { SessionInfo } from "../bindings/SessionInfo";
 import { tildify } from "../lib/format";
 import { revealInFinder } from "../lib/ipc";
-import { setUi, updateSession, useApp } from "../store/app";
+import { refreshGitStatus, setUi, updateSession, useApp } from "../store/app";
 import { IconButton } from "./ui";
 
 export function SessionHeader({ session }: { session: SessionInfo }) {
   const home = useApp((s) => s.homeDir);
   const ui = useApp((s) => s.ui);
+  const git = useApp((s) => s.gitStatus[session.workspace]);
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(session.title);
+  useEffect(() => {
+    setEditing(false);
+    setTitle(session.title);
+  }, [session.id, session.title]);
   const commit = () => {
     setEditing(false);
     if (title.trim() && title.trim() !== session.title) void updateSession({ id: session.id, title: title.trim() });
@@ -57,6 +62,23 @@ export function SessionHeader({ session }: { session: SessionInfo }) {
           <FolderOpen className="size-3 shrink-0" />
           <span className="truncate">{tildify(session.workspace, home)}</span>
         </button>
+        {git?.isRepo && git.branch && (
+          <button
+            type="button"
+            onClick={() => {
+              setUi({ right: true, rightTab: "git" });
+              void refreshGitStatus(session.workspace);
+            }}
+            title={`Git 分支：${git.branch}${git.files.length > 0 ? `（${git.files.length} 项未提交改动）` : "（工作区干净）"}`}
+            className="flex shrink-0 items-center gap-1 rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-muted hover:bg-hover hover:text-fg"
+          >
+            <GitBranch className="size-3 text-subtle" />
+            <span className="max-w-[140px] truncate">{git.branch}</span>
+            {git.files.length > 0 && <span className="text-accent">· {git.files.length}</span>}
+            {git.ahead > 0 && <span className="text-ok">↑{git.ahead}</span>}
+            {git.behind > 0 && <span className="text-warn">↓{git.behind}</span>}
+          </button>
+        )}
         <div data-tauri-drag-region className="h-full flex-1" />
         <IconButton label="右栏（⌘J）" active={ui.right} onClick={() => setUi({ right: !ui.right })}>
           <PanelRight className="size-4" />
