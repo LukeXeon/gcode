@@ -62,7 +62,10 @@ pnpm tauri dev              # 前端热更新 + Rust 调试构建
 pnpm test                   # 前端单元测试
 cd src-tauri && cargo test  # Rust 单元测试 + MCP HTTP 端到端测试
 pnpm bindings               # 重新生成 src/bindings/*.ts
+./scripts/restart-app.sh    # 打包签名版并无缝替换重启 /Applications/GCode.app
 ```
+
+使用 GCode 自身进行自举开发与无缝重启的标准流程见 [AGENTS.md](AGENTS.md)。
 
 `gcode-probe`（`src-tauri/src/bin/gcode-probe.rs`）是驱动层的调试工具，直接对正在运行的 Gemini 操作：`pane`、`sidebar`、`transcript`、`models`、`send "<text>"`、`selftest`，以及完整后端的端到端测试 `e2e <ask|accept|plan|bypass> "<prompt>"`（在临时工作区里真实走一遍 Gemini 任务模式）。从终端运行时它继承终端的辅助功能权限：
 

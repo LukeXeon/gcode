@@ -66,15 +66,17 @@ function StatusIcon({ status }: { status: ToolCallView["status"] }) {
   }
 }
 
-const ToolCard = memo(function ToolCard({ v, workspace, home }: { v: ToolCallView; workspace: string; home: string }) {
+const ToolCard = memo(function ToolCard({ v, workspace, home, jobRunning }: { v: ToolCallView; workspace: string; home: string; jobRunning: boolean }) {
   const [open, setOpen] = useState(false);
   const Icon = TOOL_ICON[v.tool] ?? Sparkles;
   const isEdit = v.tool === "edit" || v.tool === "write" || v.tool === "multi_edit";
   const stats = v.diff ? diffStats(v.diff) : null;
   const cmd = v.tool === "bash" ? String((v.args as Record<string, unknown>).command ?? "") : null;
   const hasBody = Boolean(v.diff || v.output || cmd);
+  const effectiveStatus: ToolCallView["status"] =
+    v.status === "background" && !jobRunning ? (v.exitCode !== null && v.exitCode !== 0 ? "error" : "done") : v.status;
   return (
-    <div className={cn("rounded-lg border border-line bg-panel", v.status === "error" && "border-danger/30")}>
+    <div className={cn("rounded-lg border border-line bg-panel", effectiveStatus === "error" && "border-danger/30")}>
       <button
         type="button"
         disabled={!hasBody}
@@ -89,7 +91,7 @@ const ToolCard = memo(function ToolCard({ v, workspace, home }: { v: ToolCallVie
           </span>
         )}
         {v.exitCode !== null && v.exitCode !== 0 && <Pill tone="danger">退出码 {v.exitCode}</Pill>}
-        {v.status === "background" && v.jobId && (
+        {effectiveStatus === "background" && v.jobId && (
           <span
             role="link"
             onClick={(e) => {
@@ -101,8 +103,8 @@ const ToolCard = memo(function ToolCard({ v, workspace, home }: { v: ToolCallVie
             后台 · {v.jobId}
           </span>
         )}
-        {v.durationMs !== null && v.status !== "running" && <span className="text-[11px] text-subtle">{duration(v.durationMs)}</span>}
-        <StatusIcon status={v.status} />
+        {v.durationMs !== null && effectiveStatus !== "running" && <span className="text-[11px] text-subtle">{duration(v.durationMs)}</span>}
+        <StatusIcon status={effectiveStatus} />
         {hasBody && <ChevronRight className={cn("size-3.5 text-subtle transition-transform", open && "rotate-90")} />}
       </button>
       {cmd && !open && (
@@ -412,6 +414,10 @@ export function Timeline({ session }: { session: SessionInfo }) {
   }, [previewImg]);
 
   const turns = useMemo(() => new Map((data?.turns ?? []).map((t) => [t.id, t])), [data?.turns]);
+  const runningJobs = useMemo(
+    () => new Set((data?.jobs ?? []).filter((j) => j.status === "running").map((j) => j.jobId)),
+    [data?.jobs],
+  );
   const items = data?.items ?? [];
   const lastActiveTurn = useMemo(() => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status)), [data?.turns]);
 
@@ -474,7 +480,15 @@ export function Timeline({ session }: { session: SessionInfo }) {
         group.push(<ProgressLine key={it.id} title={d.title} steps={d.steps} active={active} />);
         break;
       case "toolCall":
-        group.push(<ToolCard key={it.id} v={d} workspace={session.workspace} home={home} />);
+        group.push(
+          <ToolCard
+            key={it.id}
+            v={d}
+            workspace={session.workspace}
+            home={home}
+            jobRunning={Boolean(d.jobId && runningJobs.has(d.jobId))}
+          />,
+        );
         break;
       case "approval":
         group.push(<ApprovalCard key={it.id} v={d} workspace={session.workspace} home={home} />);

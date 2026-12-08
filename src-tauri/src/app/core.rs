@@ -273,17 +273,25 @@ impl AppCore {
         let rt = self.rt.lock();
         let srt = rt.sessions.get(&row.id);
         let pending = rt.approvals.values().filter(|a| a.sid == row.id).count() as u32;
-        let status = match srt.and_then(|s| s.active_status) {
-            Some(TurnStatus::AwaitingApproval) => SessionStatus::AwaitingApproval,
-            Some(s) if s.is_active() => {
+        let has_active = srt.and_then(|s| s.active_turn).is_some();
+        let status = match (has_active, srt.and_then(|s| s.active_status)) {
+            (true, Some(TurnStatus::AwaitingApproval)) => SessionStatus::AwaitingApproval,
+            (true, Some(s)) if s.is_active() => {
                 if pending > 0 {
                     SessionStatus::AwaitingApproval
                 } else {
                     SessionStatus::Running
                 }
             }
-            Some(TurnStatus::Error) => SessionStatus::Error,
-            _ => SessionStatus::Idle,
+            (true, _) => {
+                if pending > 0 {
+                    SessionStatus::AwaitingApproval
+                } else {
+                    SessionStatus::Running
+                }
+            }
+            (false, Some(TurnStatus::Error)) => SessionStatus::Error,
+            (false, _) => SessionStatus::Idle,
         };
         SessionInfo {
             id: row.id.clone(),
@@ -594,6 +602,9 @@ impl AppCore {
             let mut rt = self.rt.lock();
             let s = rt.sessions.entry(sid.to_string()).or_default();
             s.active_turn = None;
+            if s.active_status != Some(TurnStatus::Error) {
+                s.active_status = None;
+            }
             if continue_queue {
                 (s.queue.pop_front(), vec![])
             } else {
@@ -652,6 +663,11 @@ impl AppCore {
             t.final_markdown = md.clone();
             t.gemini_title = title.clone();
             self.update_turn(&t);
+        }
+        {
+            let mut rt = self.rt.lock();
+            let s = rt.sessions.entry(sid.to_string()).or_default();
+            s.active_status = Some(status);
         }
         // Adopt Gemini's chat title for sessions that still have the default title.
         if let (Some(title), Ok(Some(mut row))) = (title, self.db.get_session(sid)) {
@@ -1169,6 +1185,26 @@ impl AppCore {
 
     /// Re-attach to turns that were still running when GCode last exited.
     pub fn recover(self: &Arc<Self>) {
+        // Any background jobs from a previous run are gone now; settle stale ToolCall items
+        // so their cards don't keep pulsing forever in the timeline.
+        if let Ok(sessions) = self.db.list_sessions() {
+            for s in sessions {
+                if let Ok(items) = self.db.list_items(&s.id) {
+                    for mut it in items {
+                        if let ItemData::ToolCall(ref mut view) = it.data {
+                            if view.status == ToolStatus::Background || view.status == ToolStatus::Running {
+                                view.status = if view.exit_code.unwrap_or(0) == 0 {
+                                    ToolStatus::Done
+                                } else {
+                                    ToolStatus::Error
+                                };
+                                let _ = self.db.update_item(&it);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Ok(turns) = self.db.list_active_turns() else { return };
         for t in turns {
             let Ok(Some(row)) = self.db.get_session(&t.session_id) else { continue };
@@ -1301,6 +1337,29 @@ impl ToolHost for AppCore {
     }
 
     fn jobs_changed(&self, sid: &str, jobs: Vec<JobInfo>) {
+        // Sync finished background jobs back to their ToolCall timeline cards so they stop pulsing.
+        if let Ok(items) = self.db.list_items(sid) {
+            for mut it in items {
+                if let ItemData::ToolCall(ref mut view) = it.data {
+                    if view.status != ToolStatus::Background {
+                        continue;
+                    }
+                    let Some(jid) = view.job_id.as_deref() else { continue };
+                    let Some(job) = jobs.iter().find(|j| j.job_id == jid) else { continue };
+                    if job.status == JobStatus::Running {
+                        continue;
+                    }
+                    view.exit_code = job.exit_code;
+                    view.status = match job.status {
+                        JobStatus::Exited if job.exit_code.unwrap_or(0) == 0 => ToolStatus::Done,
+                        _ => ToolStatus::Error,
+                    };
+                    if self.db.update_item(&it).is_ok() {
+                        self.emit("gcode://item-upserted", &it);
+                    }
+                }
+            }
+        }
         self.emit("gcode://jobs", &JobsEvent { session_id: sid.to_string(), jobs });
     }
 
