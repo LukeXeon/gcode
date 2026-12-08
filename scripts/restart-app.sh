@@ -52,4 +52,4 @@ rename($staging, $target);
 system("open", "-a", $target);
 ' -- "${OLD_PID:-}" "$TARGET" "$STAGING"
 
-echo "已安排在 2 秒后替换并重启 $TARGET（旧 PID: ${OLD_PID:-无}）"
+echo "已安排在 2 秒后替换并重启 ${TARGET}（旧 PID: ${OLD_PID:-无}）"
