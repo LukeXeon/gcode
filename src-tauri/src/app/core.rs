@@ -384,7 +384,10 @@ impl AppCore {
         if let Some(chat) = &row.gemini_chat_id {
             self.gemini.unwatch(chat);
             if delete_gemini_chat {
-                self.gemini.delete_chat(chat).await.map_err(|e| anyhow!("删除 Gemini 对话失败：{e}"))?;
+                if let Err(e) = self.gemini.delete_chat(chat).await {
+                    log::warn!("delete_session {id}: failed to delete gemini chat {chat}: {e}");
+                    return Err(anyhow!("删除 Gemini 对话失败：{e}"));
+                }
             }
         }
         {
@@ -517,6 +520,29 @@ impl AppCore {
         Ok(turn)
     }
 
+    pub fn cancel_queued_turn(&self, sid: &str, turn_id: i64) -> Result<()> {
+        let removed = {
+            let mut rt = self.rt.lock();
+            if let Some(s) = rt.sessions.get_mut(sid) {
+                if let Some(pos) = s.queue.iter().position(|&id| id == turn_id) {
+                    s.queue.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !removed {
+            return Err(anyhow!("该消息已开始发送或不在队列中，无法取消"));
+        }
+        self.db.delete_turn(turn_id)?;
+        self.emitter.emit("gcode://turn-removed", json!({ "sessionId": sid, "turnId": turn_id }));
+        self.emit_session(sid);
+        Ok(())
+    }
+
     fn turn_attachment_paths(&self, sid: &str, turn_id: i64) -> Vec<String> {
         let Ok(items) = self.db.list_items(sid) else { return vec![] };
         for it in items {
@@ -563,6 +589,9 @@ impl AppCore {
             &turn.user_text,
         );
         let model = row.model.clone().or(settings.default_model.clone());
+        if turn.status == TurnStatus::Queued {
+            let _ = self.db.set_turn_started_at(turn_id, now_ms());
+        }
         self.set_turn_status(turn_id, TurnStatus::Sending, None);
         self.emit_session(sid);
         let me = self.clone();

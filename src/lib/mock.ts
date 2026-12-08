@@ -209,6 +209,8 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
       return { ...session, ...(a as object) } as T;
     case "send_message":
       return { ...turn, id: nextId++, userText: a.text as string, status: "queued" } as T;
+    case "cancel_queued_turn":
+      return null as T;
     case "read_attachment_data_url":
       return "" as T;
     case "search_files":

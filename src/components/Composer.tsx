@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, AtSign, Bot, ImagePlus, Shield, ShieldAlert, Square, ShieldCheck, ShieldOff, ClipboardList, X } from "lucide-react";
+import { ArrowUp, AtSign, Bot, Clock, CornerDownRight, CornerUpLeft, ImagePlus, Shield, ShieldAlert, Square, ShieldCheck, ShieldOff, ClipboardList, X } from "lucide-react";
 import { toast } from "sonner";
 
 import type { PermissionMode } from "../bindings/PermissionMode";
@@ -9,6 +9,7 @@ import { api, errorText } from "../lib/ipc";
 import { cn, mod } from "../lib/utils";
 import {
   addDraftImages,
+  cancelQueuedTurn,
   EMPTY_LIST,
   removeDraftImage,
   sendMessage,
@@ -141,7 +142,18 @@ export function Composer({ session }: { session: SessionInfo }) {
     [data?.turns],
   );
   const activeTurn = useMemo(() => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status) && t.status !== "queued"), [data?.turns]);
-  const queued = (data?.turns ?? []).filter((t) => t.status === "queued").length;
+  const queuedTurns = useMemo(() => (data?.turns ?? []).filter((t) => t.status === "queued"), [data?.turns]);
+  const queuedImageCounts = useMemo(() => {
+    const m = new Map<number, number>();
+    if (queuedTurns.length === 0) return m;
+    const ids = new Set(queuedTurns.map((t) => t.id));
+    for (const it of data?.items ?? []) {
+      if (it.turnId !== null && ids.has(it.turnId) && it.data.type === "userMessage" && it.data.images?.length) {
+        m.set(it.turnId, it.data.images.length);
+      }
+    }
+    return m;
+  }, [data?.items, queuedTurns]);
   const pending = (data?.items ?? []).filter((i) => i.data.type === "approval" && i.data.state === "pending");
 
   useEffect(() => {
@@ -403,6 +415,55 @@ export function Composer({ session }: { session: SessionInfo }) {
           有 {pending.length} 个操作等待你批准，点击查看
         </button>
       )}
+      {queuedTurns.length > 0 && (
+        <div className="mb-2 overflow-hidden rounded-xl border border-line-strong bg-panel/90">
+          <div className="flex items-center gap-1.5 border-b border-line px-3 py-1.5 text-[11.5px] text-subtle">
+            <Clock className="size-3.5 text-accent" />
+            <span className="font-medium text-muted">排队中（{queuedTurns.length}）</span>
+            <span>· 上一轮结束后按顺序发送</span>
+          </div>
+          <div className="divide-y divide-line">
+            {queuedTurns.map((t) => {
+              const imgCount = queuedImageCounts.get(t.id) ?? 0;
+              const preview = t.userText.trim() || (imgCount > 0 ? `[${imgCount} 张图片]` : "");
+              return (
+                <div key={t.id} className="group flex items-center gap-2 px-3 py-1.5 text-[12.5px]">
+                  <CornerDownRight className="size-3.5 shrink-0 text-subtle" />
+                  <span className="min-w-0 flex-1 truncate text-fg" title={t.userText}>
+                    {preview}
+                  </span>
+                  {imgCount > 0 && t.userText.trim() && (
+                    <span className="shrink-0 rounded bg-sunken px-1.5 py-0.5 text-[10.5px] text-subtle">图片 ×{imgCount}</span>
+                  )}
+                  <button
+                    type="button"
+                    title="撤回到输入框编辑"
+                    onClick={async () => {
+                      const ok = await cancelQueuedTurn(session.id, t.id);
+                      if (ok && t.userText) {
+                        const next = draft.trim() ? `${t.userText}\n${draft}` : t.userText;
+                        setDraft(session.id, next);
+                        requestAnimationFrame(() => ta.current?.focus());
+                      }
+                    }}
+                    className="rounded p-1 text-subtle opacity-70 transition-opacity hover:bg-hover hover:text-fg group-hover:opacity-100"
+                  >
+                    <CornerUpLeft className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title="取消排队"
+                    onClick={() => void cancelQueuedTurn(session.id, t.id)}
+                    className="rounded p-1 text-subtle opacity-70 transition-opacity hover:bg-hover hover:text-danger group-hover:opacity-100"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
       <div
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
@@ -489,7 +550,6 @@ export function Composer({ session }: { session: SessionInfo }) {
           >
             <ImagePlus className="size-3.5" />
           </button>
-          {queued > 0 && <span className="ml-1 text-[11.5px] text-subtle">已排队 {queued} 条</span>}
           <div className="flex-1" />
           {activeTurn ? (
             <button

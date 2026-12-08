@@ -494,26 +494,37 @@ export function Timeline({ session }: { session: SessionInfo }) {
   }, [previewImg]);
 
   const turns = useMemo(() => new Map((data?.turns ?? []).map((t) => [t.id, t])), [data?.turns]);
+  const queuedTurnIds = useMemo(
+    () => new Set((data?.turns ?? []).filter((t) => t.status === "queued").map((t) => t.id)),
+    [data?.turns],
+  );
   const runningJobs = useMemo(
     () => new Set((data?.jobs ?? []).filter((j) => j.status === "running").map((j) => j.jobId)),
     [data?.jobs],
   );
   const items = data?.items ?? [];
+  const visibleItems = useMemo(
+    () => items.filter((it) => it.turnId === null || !queuedTurnIds.has(it.turnId)),
+    [items, queuedTurnIds],
+  );
   const toolCounts = useMemo(() => {
     const m = new Map<number, number>();
-    for (const it of items) {
+    for (const it of visibleItems) {
       if (it.turnId !== null && it.data.type === "toolCall") {
         m.set(it.turnId, (m.get(it.turnId) ?? 0) + 1);
       }
     }
     return m;
-  }, [items]);
-  const lastActiveTurn = useMemo(() => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status)), [data?.turns]);
+  }, [visibleItems]);
+  const lastActiveTurn = useMemo(
+    () => [...(data?.turns ?? [])].reverse().find((t) => isActive(t.status) && t.status !== "queued"),
+    [data?.turns],
+  );
 
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [items, data?.turns]);
+  }, [visibleItems, data?.turns]);
 
   useEffect(() => {
     stick.current = true;
@@ -529,71 +540,78 @@ export function Timeline({ session }: { session: SessionInfo }) {
     setShowJump(!near);
   };
 
-  const blocks: ReactNode[] = [];
-  let lastTurn: number | null | undefined = undefined;
-  let group: ReactNode[] = [];
-  let groupTurn: TurnInfo | undefined;
-  const flush = () => {
-    if (group.length === 0) return;
-    blocks.push(
-      <div key={`g${blocks.length}`} className={cn("space-y-2.5", groupTurn?.rewound && "opacity-45")}>
-        {group}
-      </div>,
-    );
-    group = [];
-  };
-  for (const it of items) {
-    if (it.turnId !== lastTurn) {
-      flush();
-      lastTurn = it.turnId;
-      groupTurn = it.turnId !== null ? turns.get(it.turnId) : undefined;
-      if (groupTurn) {
-        const t = groupTurn;
-        group.push(
-          <TurnDivider
-            key={`d${t.id}`}
-            turn={t}
-            toolCount={toolCounts.get(t.id) ?? 0}
-            onRewind={() => setRewindTurn(t)}
-            onRetry={() => void sendMessage(session.id, t.userText)}
-          />,
-        );
+  // Group items by turnId so that a turn's items stay together even if a queued turn was
+  // inserted earlier, and queued turns are excluded (they live pinned above the Composer).
+  const turnItemMap = new Map<number, typeof visibleItems>();
+  const slots: Array<{ kind: "turn"; turnId: number } | { kind: "loose"; item: (typeof visibleItems)[number] }> = [];
+  for (const it of visibleItems) {
+    if (it.turnId === null) {
+      slots.push({ kind: "loose", item: it });
+    } else {
+      let list = turnItemMap.get(it.turnId);
+      if (!list) {
+        list = [];
+        turnItemMap.set(it.turnId, list);
+        slots.push({ kind: "turn", turnId: it.turnId });
       }
+      list.push(it);
     }
+  }
+
+  const renderItem = (it: (typeof visibleItems)[number], active: boolean): ReactNode => {
     const d = it.data;
-    const active = groupTurn ? isActive(groupTurn.status) : false;
     switch (d.type) {
       case "userMessage":
-        group.push(<UserBubble key={it.id} text={d.text} images={d.images} onPreview={(src, name) => setPreviewImg({ src, name })} />);
-        break;
+        return <UserBubble key={it.id} text={d.text} images={d.images} onPreview={(src, name) => setPreviewImg({ src, name })} />;
       case "assistantMessage":
-        group.push(<AssistantBlock key={it.id} markdown={d.markdown} streaming={d.partial && active} />);
-        break;
+        return <AssistantBlock key={it.id} markdown={d.markdown} streaming={d.partial && active} />;
       case "progress":
-        group.push(<ProgressLine key={it.id} title={d.title} steps={d.steps} active={active} />);
-        break;
+        return <ProgressLine key={it.id} title={d.title} steps={d.steps} active={active} />;
       case "toolCall":
-        group.push(
+        return (
           <ToolCard
             key={it.id}
             v={d}
             workspace={session.workspace}
             home={home}
             jobRunning={Boolean(d.jobId && runningJobs.has(d.jobId))}
-          />,
+          />
         );
-        break;
       case "approval":
-        group.push(<ApprovalCard key={it.id} v={d} workspace={session.workspace} home={home} />);
-        break;
+        return <ApprovalCard key={it.id} v={d} workspace={session.workspace} home={home} />;
       case "notice":
-        group.push(<Notice key={it.id} level={d.level} text={d.text} />);
-        break;
+        return <Notice key={it.id} level={d.level} text={d.text} />;
     }
-  }
-  flush();
+  };
 
-  const waiting = lastActiveTurn && (lastActiveTurn.status === "sending" || lastActiveTurn.status === "queued");
+  const blocks: ReactNode[] = slots.map((slot, idx) => {
+    if (slot.kind === "loose") {
+      return (
+        <div key={`l${slot.item.id}`} className="space-y-2.5">
+          {renderItem(slot.item, false)}
+        </div>
+      );
+    }
+    const t = turns.get(slot.turnId);
+    const active = t ? isActive(t.status) : false;
+    const list = turnItemMap.get(slot.turnId) ?? [];
+    return (
+      <div key={`t${slot.turnId}-${idx}`} className={cn("space-y-2.5", t?.rewound && "opacity-45")}>
+        {t && (
+          <TurnDivider
+            key={`d${t.id}`}
+            turn={t}
+            toolCount={toolCounts.get(t.id) ?? 0}
+            onRewind={() => setRewindTurn(t)}
+            onRetry={() => void sendMessage(session.id, t.userText)}
+          />
+        )}
+        {list.map((it) => renderItem(it, active))}
+      </div>
+    );
+  });
+
+  const waiting = lastActiveTurn?.status === "sending";
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -603,16 +621,16 @@ export function Timeline({ session }: { session: SessionInfo }) {
             <div className="flex h-40 items-center justify-center">
               <Spinner />
             </div>
-          ) : items.length === 0 ? (
+          ) : visibleItems.length === 0 ? (
             <EmptySession session={session} />
-          ) : items.length >= 40 && blocks.length >= 10 ? (
+          ) : visibleItems.length >= 40 && blocks.length >= 10 ? (
             <VirtualBlocks blocks={blocks} scroller={scroller} />
           ) : (
             blocks
           )}
           {waiting && (
             <div className="mt-3 flex items-center gap-2 text-[12px] text-subtle">
-              <Spinner /> {lastActiveTurn.status === "queued" ? "排队中，等上一轮结束后发送…" : "正在交给 Gemini…"}
+              <Spinner /> 正在交给 Gemini…
             </div>
           )}
         </div>

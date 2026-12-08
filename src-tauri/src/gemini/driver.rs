@@ -530,15 +530,42 @@ impl Driver {
         let item = wait_for(Duration::from_secs(2), Duration::from_millis(80), || {
             let mut budget = 60;
             let t = btn.tree(3, &mut budget, &|_| false);
-            t.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete).map(|m| m.el.clone())
+            if let Some(m) = t.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete) {
+                return Some(m.el.clone());
+            }
+            // Fallback: some macOS/SwiftUI builds attach the context AXMenu to the outline or window.
+            for root in [&outline.el, &w] {
+                for child in root.children() {
+                    if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
+                        let mut b = 60;
+                        let mt = child.tree(3, &mut b, &|_| false);
+                        if let Some(m) = mt.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete) {
+                            return Some(m.el.clone());
+                        }
+                    }
+                }
+            }
+            None
         })
-        .ok_or_else(|| anyhow!("没有出现对话的右键菜单"))?;
+        .ok_or_else(|| {
+            // Best-effort close any stray menu so it doesn't linger in Gemini.
+            for child in btn.children() {
+                if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
+                    let _ = child.perform("AXCancel");
+                }
+            }
+            anyhow!("没有出现对话的右键菜单")
+        })?;
         item.press().map_err(|e| anyhow!("点击“删除”失败（AX 错误 {e}）"))?;
         let confirm = wait_for(Duration::from_secs(3), Duration::from_millis(100), || {
             let w = self.main_window()?;
-            let mut budget = 300;
-            let t = w.tree(4, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea");
-            t.find(&|n| n.role == "AXSheet").and_then(|s| s.by_id(ids::SHEET_CONFIRM)).map(|b| b.el.clone())
+            let mut budget = 400;
+            let t = w.tree(8, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea");
+            let sheet = t.find(&|n| n.role == "AXSheet")?;
+            sheet
+                .by_id(ids::SHEET_CONFIRM)
+                .or_else(|| sheet.find(&|n| n.role == "AXButton" && n.title == sel.menu_delete))
+                .map(|b| b.el.clone())
         })
         .ok_or_else(|| anyhow!("没有出现删除确认框"))?;
         confirm.press().map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;

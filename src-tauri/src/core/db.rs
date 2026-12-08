@@ -292,6 +292,18 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_turn_started_at(&self, id: i64, started_at: i64) -> Result<()> {
+        self.conn.lock().execute("UPDATE turns SET started_at=?2 WHERE id=?1", params![id, started_at])?;
+        Ok(())
+    }
+
+    pub fn delete_turn(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM items WHERE turn_id=?1", [id])?;
+        conn.execute("DELETE FROM turns WHERE id=?1", [id])?;
+        Ok(())
+    }
+
     pub fn get_turn_sent_text(&self, id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock();
         Ok(conn.query_row("SELECT sent_text FROM turns WHERE id=?1", [id], |r| r.get(0)).optional()?.flatten())

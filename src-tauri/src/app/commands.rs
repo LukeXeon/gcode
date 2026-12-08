@@ -67,6 +67,11 @@ pub fn send_message(core: Core, session_id: String, text: String, images: Option
 }
 
 #[tauri::command]
+pub fn cancel_queued_turn(core: Core, session_id: String, turn_id: i64) -> R<()> {
+    core.cancel_queued_turn(&session_id, turn_id).map_err(e)
+}
+
+#[tauri::command]
 pub fn read_attachment_data_url(core: Core, path: String) -> R<String> {
     core.read_attachment_data_url(&path).map_err(e)
 }

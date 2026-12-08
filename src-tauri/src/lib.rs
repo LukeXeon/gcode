@@ -173,6 +173,7 @@ pub fn run() {
             app::commands::delete_session,
             app::commands::get_timeline,
             app::commands::send_message,
+            app::commands::cancel_queued_turn,
             app::commands::read_attachment_data_url,
             app::commands::stop_turn,
             app::commands::respond_approval,

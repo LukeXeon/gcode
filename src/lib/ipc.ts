@@ -56,6 +56,8 @@ export const api = {
   timeline: (sessionId: string) => invoke<SessionTimeline>("get_timeline", { sessionId }),
   send: (sessionId: string, text: string, images?: ImageInput[]) =>
     invoke<TurnInfo>("send_message", { sessionId, text, images: images && images.length > 0 ? images : undefined }),
+  cancelQueuedTurn: (sessionId: string, turnId: number) =>
+    invoke<null>("cancel_queued_turn", { sessionId, turnId }),
   readAttachmentDataUrl: (path: string) => invoke<string>("read_attachment_data_url", { path }),
   stop: (sessionId: string) => invoke<null>("stop_turn", { sessionId }),
   respondApproval: (a: {
@@ -96,6 +98,7 @@ export const events = {
   sessionUpdated: (cb: (s: SessionInfo) => void) => listen("gcode://session-updated", cb),
   sessionRemoved: (cb: (p: { id: string }) => void) => listen("gcode://session-removed", cb),
   turnUpdated: (cb: (t: TurnInfo) => void) => listen("gcode://turn-updated", cb),
+  turnRemoved: (cb: (p: { sessionId: string; turnId: number }) => void) => listen("gcode://turn-removed", cb),
   itemUpserted: (cb: (i: TimelineItem) => void) => listen("gcode://item-upserted", cb),
   todos: (cb: (e: TodosEvent) => void) => listen("gcode://todos", cb),
   jobs: (cb: (e: JobsEvent) => void) => listen("gcode://jobs", cb),

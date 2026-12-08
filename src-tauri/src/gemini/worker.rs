@@ -290,6 +290,26 @@ impl Worker {
         }
     }
 
+    /// Run `delete_chat` while temporarily pausing the AXObserver hide guard so that
+    /// `AXShowMenu` / `AXSheet` window-creation events aren't immediately dismissed by
+    /// `park_and_hide`. If deleting fails while the window is parked in the 1px off-screen
+    /// corner, temporarily move it back to its saved position (still hidden) and retry once.
+    fn delete_chat_guarded(&mut self, chat_id: &str) -> Result<(), String> {
+        let was_guarded = self.should_hide();
+        self.hide_guard.store(false, Ordering::Relaxed);
+        let mut res = self.d.delete_chat(chat_id).map_err(|e| e.to_string());
+        if let Err(ref e) = res {
+            if was_guarded && !e.contains("侧栏里找不到这个对话") {
+                log::warn!("delete_chat({chat_id}) failed while parked ({e}); retrying with restored window position");
+                app::restore_window_position(&self.saved_window_pos);
+                std::thread::sleep(Duration::from_millis(80));
+                res = self.d.delete_chat(chat_id).map_err(|e| e.to_string());
+            }
+        }
+        self.park_and_hide_if_needed();
+        res
+    }
+
     fn emit_status(&mut self) {
         self.status.running = app::is_running();
         self.status.hidden = self.status.running && app::is_hidden();
@@ -551,7 +571,7 @@ impl Worker {
                 let _ = reply.send(r);
             }
             Cmd::DeleteChat { chat_id, reply } => {
-                let r = if self.ready { self.d.delete_chat(&chat_id).map_err(|e| e.to_string()) } else { Err(self.not_ready_err()) };
+                let r = if self.ready { self.delete_chat_guarded(&chat_id) } else { Err(self.not_ready_err()) };
                 let _ = reply.send(r);
             }
             Cmd::SelfTest(reply) => {

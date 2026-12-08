@@ -229,6 +229,12 @@ export async function init(): Promise<void> {
           if (ws) void refreshGitStatus(ws);
         }
       }),
+      events.turnRemoved(({ sessionId, turnId }) =>
+        patchData(sessionId, (d) => ({
+          turns: d.turns.filter((t) => t.id !== turnId),
+          items: d.items.filter((i) => i.turnId !== turnId),
+        })),
+      ),
       events.itemUpserted((i) => patchData(i.sessionId, (d) => ({ items: upsertItem(d.items, i) }))),
       events.todos((e) => patchData(e.sessionId, () => ({ todos: e.todos }))),
       events.jobs((e) => patchData(e.sessionId, () => ({ jobs: e.jobs }))),
@@ -316,6 +322,20 @@ export async function sendMessage(sid: string, text: string, images: DraftImage[
     setDraft(sid, text);
     if (images.length > 0) setDraftImages(sid, images);
     toast.error(`发送失败：${errorText(e)}`);
+  }
+}
+
+export async function cancelQueuedTurn(sid: string, turnId: number): Promise<boolean> {
+  try {
+    await api.cancelQueuedTurn(sid, turnId);
+    patchData(sid, (d) => ({
+      turns: d.turns.filter((t) => t.id !== turnId),
+      items: d.items.filter((i) => i.turnId !== turnId),
+    }));
+    return true;
+  } catch (e) {
+    toast.error(`取消排队失败：${errorText(e)}`);
+    return false;
   }
 }
 
