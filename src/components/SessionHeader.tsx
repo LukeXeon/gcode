@@ -5,7 +5,6 @@ import type { SessionInfo } from "../bindings/SessionInfo";
 import { tildify } from "../lib/format";
 import { revealInFinder } from "../lib/ipc";
 import { setUi, updateSession, useApp } from "../store/app";
-import { ModelSelect, ModeSelect } from "./Composer";
 import { IconButton } from "./ui";
 
 export function SessionHeader({ session }: { session: SessionInfo }) {
@@ -59,8 +58,6 @@ export function SessionHeader({ session }: { session: SessionInfo }) {
           <span className="truncate">{tildify(session.workspace, home)}</span>
         </button>
         <div data-tauri-drag-region className="h-full flex-1" />
-        <ModelSelect session={session} side="bottom" />
-        <ModeSelect session={session} side="bottom" />
         <IconButton label="右栏（⌘J）" active={ui.right} onClick={() => setUi({ right: !ui.right })}>
           <PanelRight className="size-4" />
         </IconButton>
